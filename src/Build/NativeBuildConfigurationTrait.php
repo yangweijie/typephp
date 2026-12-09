@@ -217,6 +217,14 @@ trait NativeBuildConfigurationTrait
         }
         $libraryPaths[] = $this->getPhpxDir() . '/lib';
 
+        // Homebrew libiconv exports libiconv_* symbols required by php-builder's
+        // iconv extension; the macOS system libiconv only exports iconv_*.
+        if ($this->isMacos() && $this->isPhpBuilderBuild()
+            && in_array('iconv', $this->sapiEnabledExtensions, true)
+            && is_dir('/opt/homebrew/opt/libiconv/lib')) {
+            $libraryPaths[] = '/opt/homebrew/opt/libiconv/lib';
+        }
+
         // Add the platform-specific PHP library paths
         if ($platform instanceof Windows) {
             $phpLibPaths = $platform->buildPhpSdkLibPaths($this->getPhpDir());
@@ -322,6 +330,12 @@ trait NativeBuildConfigurationTrait
                 $libraries[] = 'stdc++';
             } elseif ($this->isMacos() || $this->isIosTarget()) {
                 $libraries[] = 'c++';
+            }
+            // php-builder 编译进 iconv 扩展时，libphp.a 引用 libiconv_* 符号，
+            // macOS 需显式链接 -liconv（系统库），否则最终链接失败。
+            if ($this->isMacos() && $this->isPhpBuilderBuild()
+                && in_array('iconv', $this->sapiEnabledExtensions, true)) {
+                $libraries[] = 'iconv';
             }
         }
 
