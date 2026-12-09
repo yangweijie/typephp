@@ -70,6 +70,14 @@ final class SapiExtensionConfiguration
             if ($option !== null) {
                 $options[] = $option;
             }
+            // GD 的文字/图像格式能力由独立 PHP_ARG_WITH 开关控制（--with-freetype 等），
+            // findConfigureOption() 只取与扩展同名的 --enable-gd，导致 imagettftext 等函数缺失。
+            // 显式补上这些可选依赖，让 GD 具备 freetype 文字渲染能力（MV 引擎依赖）。
+            if ($extension === 'gd') {
+                foreach (['freetype', 'jpeg', 'webp'] as $gdFeature) {
+                    $options[] = '--with-' . $gdFeature;
+                }
+            }
             foreach (self::requiredDependencies($configuration, $extension) as $dependency) {
                 $pending[] = $dependency;
             }
