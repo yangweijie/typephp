@@ -17,7 +17,7 @@
   "require": {
     "php": ">=8.4 <8.6",
     "composer-runtime-api": "^2.2",
-    "nikic/php-parser": "^5.6",
+    "ext-tokenizer": "*",
     "league/climate": "^3.10",
     "marcj/topsort": "^2.0",
     "symfony/var-dumper": "^8.0",
@@ -25,15 +25,20 @@
     "swoole/phpx": "dev-master",
     "ajaxray/ansikit": "^0.3"
   },
+  "replace": {
+    "nikic/php-parser": "5.10.0"
+  },
   "require-dev": {
     "phpunit/phpunit": "^10.4",
     "friendsofphp/php-cs-fixer": "^3.40",
     "phpstan/phpstan": "^2.2",
-    "swoole/php-nano": "^1.1"
+    "swoole/php-nano": "dev-master"
   },
   "autoload": {
     "psr-4": {
-      "TypePhp\\": "src"
+      "TypePhp\\": "src",
+      "TypePhp\\Syntax\\": "parser/src",
+      "PhpParser\\": "parser/upstream/lib/PhpParser"
     }
   },
   "scripts": {

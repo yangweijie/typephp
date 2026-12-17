@@ -8,6 +8,8 @@
 
 namespace TypePhp\Optimizer;
 
+use TypePhp\Analysis\CompactVariableNames;
+use TypePhp\Generator\StringLiteralGenerator;
 use TypePhp\Type;
 
 use TypePhp\Resolver\Reflection;
@@ -77,17 +79,17 @@ trait FuncCallOptimizer
             'number_format',
             'implode',
             'array_key_first', 'array_key_last',
-            'array_values',
             'version_compare', 'gettype',
             'is_array', 'is_string', 'is_object', 'is_resource',
             'is_scalar', 'is_numeric', 'is_countable', 'is_iterable',
-            'array_is_list', 'is_dir', 'is_file', 'file_exists', 'realpath',
+            'is_dir', 'is_file', 'file_exists', 'realpath',
             'in_array', 'array_search',
             'md5', 'sha1', 'hash', 'print_r',
             'base64_encode', 'base64_decode',
             'urlencode', 'urldecode', 'rawurlencode', 'rawurldecode',
-            'json_encode', 'json_decode', 'serialize', 'unserialize',
-            'strstr', 'strrpos', 'is_a', 'is_subclass_of',
+            // unserialize needs its Zend frame for warnings and user callbacks.
+            'json_encode', 'json_decode', 'serialize',
+            'is_a', 'is_subclass_of',
             'uniqid',
             'dirname', 'basename',
             // Math: trig, hyperbolic, exp/log, misc
@@ -102,11 +104,13 @@ trait FuncCallOptimizer
         ];
 
         $extra = [
-            'array_values' => ['handler' => 'genFilteredValues'],
+            'array_values' => ['handler' => 'genFilteredValues', 'mixedUnaryType' => Type::ARRAY],
+            'array_slice' => ['handler' => 'genArrayRange'],
+            'array_reverse' => ['handler' => 'genArrayRange'],
+            'array_is_list' => ['mixedUnaryType' => Type::BOOL],
             'min' => ['handler' => 'genIntegerMinMax'],
             'max' => ['handler' => 'genIntegerMinMax'],
             'dirname' => ['handler' => 'genDirnameContext'],
-            'unserialize' => ['handler' => 'genUnserializeContext'],
             'implode' => ['handler' => 'genKeyJoinContext'],
             'trim' => ['handler' => 'genSubstringConsumer'],
             'ltrim' => ['handler' => 'genSubstringConsumer'],
@@ -120,21 +124,23 @@ trait FuncCallOptimizer
             'join'             => ['target' => 'implode', 'handler' => 'genKeyJoinContext'],
             'stristr'          => 'stristr',
 
-            'strlen'            => ['handler' => 'genTrimConsumer', 'literalTrimMask' => true, 'constFold' => self::FOLD_STRING_LEN],
+            'strlen'            => ['handler' => 'genStrlen', 'literalTrimMask' => true, 'constFold' => self::FOLD_STRING_LEN],
             'ord'               => ['handler' => 'genOrd'],
+            'sprintf'           => ['handler' => 'genSprintf'],
+            'preg_match'        => ['handler' => 'genPregMatch'],
             'pack'              => ['handler' => 'genPack', 'returnType' => Type::STR],
             'unpack'            => ['handler' => 'genUnpackContext'],
-            'ucfirst'           => [],
-            'lcfirst'           => [],
+            'ucfirst'           => ['handler' => 'genSubstringConsumer'],
+            'lcfirst'           => ['handler' => 'genSubstringConsumer'],
             'strtolower'        => ['handler' => 'genSubstringConsumer', 'literalTrimMask' => true, 'constFold' => self::FOLD_STRING_CASE],
             'strtoupper'        => ['handler' => 'genSubstringConsumer', 'literalTrimMask' => true, 'constFold' => self::FOLD_STRING_CASE],
             'crc32'             => [],
             'chr'               => ['handler' => 'genChr'],
             'strcmp'            => ['constFold' => self::FOLD_CMP2],
             'strcasecmp'        => ['constFold' => self::FOLD_CMP2],
-            'str_starts_with'   => [],
-            'str_ends_with'     => [],
-            'str_contains'      => [],
+            'str_starts_with'   => ['handler' => 'genStringTest'],
+            'str_ends_with'     => ['handler' => 'genStringTest'],
+            'str_contains'      => ['handler' => 'genStringTest'],
 
             // Date/time core functions. Keep their ABI explicit so these
             // calls never depend on runtime Reflection metadata or fall back
@@ -252,10 +258,13 @@ trait FuncCallOptimizer
 
             'strncmp'           => ['constFold' => self::FOLD_CMP3],
             'strncasecmp'       => ['constFold' => self::FOLD_CMP3],
-            'explode'           => [],
-            'strpos'            => [],
-            'stripos'           => [],
-            'substr'            => [],
+            'explode'           => ['handler' => 'genExplode'],
+            'strpos'            => ['handler' => 'genStringSearch'],
+            'stripos'           => ['handler' => 'genStringSearch'],
+            'strrpos'           => ['handler' => 'genStringSearch'],
+            'strstr'            => ['handler' => 'genStringSearch'],
+            'substr_count'      => ['handler' => 'genStringSearch'],
+            'substr'            => ['handler' => 'genSubstr'],
             'str_repeat'        => [],
             'array_fill'        => [],
 
@@ -271,6 +280,7 @@ trait FuncCallOptimizer
 
             // Big* dispatch
             'abs' => [
+                'mixedUnaryType' => Type::VAR,
                 'bigDispatch' => [
                     Type::BIGINT => 'php::BigInt::abs',
                     Type::BIGFLOAT => 'php::BigFloat::abs',
@@ -320,7 +330,7 @@ trait FuncCallOptimizer
             'is_bool'   => ['constFold' => self::FOLD_SSA_TYPE, 'constFoldExtra' => Type::BOOL],
 
             // Exact zval predicates; metadata is consumed by count-only fusion.
-            'is_string' => ['predicateType' => Type::STR],
+            'is_string' => ['handler' => 'genIsString', 'predicateType' => Type::STR],
             'is_array' => ['predicateType' => Type::ARRAY],
 
             // Custom handlers
@@ -334,7 +344,7 @@ trait FuncCallOptimizer
             'compact'            => ['handler' => 'genCompact'],
             'in_array'           => ['handler' => 'genInArray'],
 
-            'array_keys'         => ['handler' => 'genArrayKeys'],
+            'array_keys'         => ['handler' => 'genArrayKeys', 'mixedUnaryType' => Type::ARRAY],
             'array_key_exists'   => ['handler' => 'genArrayKeyExists'],
             'round'              => ['handler' => 'genRound'],
             // count() is also a language-level Native operation when its
@@ -343,6 +353,11 @@ trait FuncCallOptimizer
             'define'             => ['handler' => 'genDefine'],
             'is_callable'        => ['handler' => 'genIsCallable'],
         ];
+
+        foreach (['array_push', 'array_pop', 'array_shift', 'array_unshift', 'array_splice', 'shuffle',
+            'reset', 'end', 'next', 'prev', 'current', 'key'] as $name) {
+            $extra[$name] = ['handler' => 'genLocalArrayBuiltin'];
+        }
 
         // PHPX implements these directly with <cctype>. They remain
         // available even when the target libphp has no ext/ctype.
@@ -408,6 +423,9 @@ trait FuncCallOptimizer
             // require Zend's runtime binding/expansion semantics, so reject
             // them before any optimizer-specific handler can consume them.
             if ($arg instanceof Node\Arg) {
+                if ($this->isVarExpr($arg->value) && !($name === 'count' && count($expr->args) === 1)) {
+                    $this->assertStdContainerDoesNotEscapeNativeObjects($arg, $this->parseIdentifier($arg->value));
+                }
                 if ($arg->unpack) {
                     return false;
                 }
@@ -465,6 +483,12 @@ trait FuncCallOptimizer
             $name = $targetName;
         }
 
+        if (isset($config['mixedUnaryType'])) {
+            $call = $this->tryMixedUnaryCall($name, $expr, $config['mixedUnaryType']);
+            if ($call !== false) {
+                return $call;
+            }
+        }
         if (isset($config['handler'])) {
             return $this->{$config['handler']}($name, $expr, $config);
         }
@@ -980,9 +1004,15 @@ trait FuncCallOptimizer
     protected function doFoldStringLen(Node\Expr\FuncCall $expr): string|false
     {
         $arg = $expr->args[0]->value;
-        return ($arg instanceof Node\Scalar\String_)
-            ? strlen($arg->value) . $this->getPlatform()->getIntegerLiteralSuffix()
-            : false;
+        $length = $arg instanceof Node\Scalar\String_ ? strlen($arg->value)
+            : $this->context->localStrings?->length($arg);
+        if ($length === null) {
+            return false;
+        }
+        if (!$arg instanceof Node\Scalar\String_) {
+            $this->parseExpr($arg);
+        }
+        return $length . $this->getPlatform()->getIntegerLiteralSuffix();
     }
 
     protected function doFoldStringCase(string $name, Node\Expr\FuncCall $expr): string|false
@@ -1137,6 +1167,20 @@ trait FuncCallOptimizer
     // Custom handlers
     // =========================================================================
 
+    protected function genIsString(string $name, Node\Expr\FuncCall $expr, array $config): string|false
+    {
+        if ($this->isContextBuiltinCall($expr, $name, 1, 1)) {
+            $value = $expr->args[0]->value;
+            $args = $this->propertyProbeArguments($value) ?? $this->dimensionReadArguments($value);
+            if ($args !== null) {
+                $helper = $value instanceof Node\Expr\PropertyFetch ? 'typephp_property_is_string' : 'typephp_dim_is_string';
+                $expr->setAttribute(self::ATTR_LOWERED_TYPE, Type::BOOL);
+                return $helper . '(' . $args . ')';
+            }
+        }
+        return $this->dispatchFuncCall($name, $expr, $config);
+    }
+
     protected function genIsNull(string $n, Node\Expr\FuncCall $e, array $c): string
     {
         $value = $e->args[0]->value;
@@ -1163,6 +1207,17 @@ trait FuncCallOptimizer
         return $this->dispatchFuncCall('is_callable', $e, ['target' => 'php::fn::is_callable']);
     }
 
+    private function tryMixedUnaryCall(string $name, Node\Expr\FuncCall $expr, string $type): string|false
+    {
+        if ($this->isWasiTarget() || !$this->isContextBuiltinCall($expr, $name, 1, 1)
+            || ($input = $this->mixedReadValue($expr->args[0]->value)) === null) {
+            return false;
+        }
+        $expr->setAttribute(self::ATTR_LOWERED_TYPE, $type);
+        $expr->setAttribute(self::ATTR_OWNED_RESULT, true);
+        return 'typephp_mixed_' . $name . '(' . $this->builtinResolver($name) . ', ' . $input . ')';
+    }
+
     protected function genGetClassOptimized(string $n, Node\Expr\FuncCall $e, array $c): string|false
     {
         if ($e->args === []) {
@@ -1184,7 +1239,7 @@ trait FuncCallOptimizer
         if ($this->isVarExpr($obj) && isset($this->context->exactObjects[$obj->name])) {
             return $this->getLiteralString($this->context->exactObjects[$obj->name]);
         }
-        return false;
+        return $this->tryMixedUnaryCall($n, $e, Type::STR);
     }
 
     protected function genGetParentClass(string $n, Node\Expr\FuncCall $e, array $c): string
@@ -1219,6 +1274,19 @@ trait FuncCallOptimizer
     protected function genOrd(string $name, Node\Expr\FuncCall $expr, array $config): string|false
     {
         $access = $expr->args[0]->value ?? null;
+        if (!$this->isWasiTarget() && $this->usesNativeScalarStorage(Type::INT)
+            && $access instanceof Node\Expr\ArrayDimFetch && $access->dim !== null
+            && $access->var instanceof Node\Expr\Variable && $this->isContextBuiltinCall($expr, $name, 1, 1)
+            && $this->context->getMaterializedExpression($access) === null
+            && $this->getTypedArrayAccessDefinition($access) === null
+            && $this->detectDeclaredClassOfExpr($access->var) === ''
+            && $this->isSimpleIntegerOperand($access->dim)
+            && ($source = $this->mixedReadValue($access->var)) !== null
+        ) {
+            $expr->setAttribute(self::ATTR_LOWERED_TYPE, Type::INT);
+            return 'typephp_mixed_ord_at(' . $this->builtinResolver($name) . ', '
+                . $source . ', ' . $this->parseExpr($access->dim) . ')';
+        }
         if (count($expr->args) !== 1
             || !$access instanceof Node\Expr\ArrayDimFetch || $access->dim === null
             || !$this->isVarExpr($access->var)
@@ -1295,9 +1363,12 @@ trait FuncCallOptimizer
             || count($haystack->items) === 0 || count($haystack->items) > 8) {
             return $this->dispatchFuncCall($name, $expr, $config);
         }
+        // The direct comparisons below embed each string as a single C++ token.
+        // Leave oversized values to the ordinary array and string generators.
         foreach ($haystack->items as $item) {
             if ($item === null || $item->byRef || $item->unpack || $item->key !== null
                 || !($item->value instanceof Node\Scalar\String_ || $item->value instanceof Node\Scalar\Int_)
+                || ($item->value instanceof Node\Scalar\String_ && !StringLiteralGenerator::fitsLiteral($item->value->value))
                 || ($this->bigintTypes && $item->value instanceof Node\Scalar\Int_)) {
                 return $this->dispatchFuncCall($name, $expr, $config);
             }
@@ -1346,6 +1417,28 @@ trait FuncCallOptimizer
 
     protected function genArrayKeyExists(string $n, Node\Expr\FuncCall $e, array $c): string|false
     {
+        if (count($e->args) !== 2) {
+            return false;
+        }
+        [$index, $base] = [$e->args[0]->value, $e->args[1]->value];
+        if (!$this->isWasiTarget() && $base instanceof Node\Expr\Variable && is_string($base->name)
+            && !$this->isSuperGlobal($base->name) && $this->isContextBuiltinCall($e, $n, 2, 2)) {
+            $array = $this->parseIdentifier($base);
+            $mixed = $this->isPlainMixedLocal($base, $array);
+            if ($mixed || $this->getDirectArrayOperandType($base, $array) === Type::ARRAY) {
+                // Only the key may invoke a handler. The second argument is a
+                // stable local whose value is inspected after that read.
+                $key = $this->mixedReadValue($index);
+                if ($key === null && $mixed && ($this->isPureCompositionValue($index, Type::STR)
+                    || ($this->usesNativeScalarStorage(Type::INT) && $this->isPureCompositionValue($index, Type::INT)))) {
+                    $key = $this->getArg($e, 0);
+                }
+                if ($key !== null) {
+                    $e->setAttribute(self::ATTR_LOWERED_TYPE, Type::BOOL);
+                    return 'typephp_array_key_exists(' . $this->builtinResolver($n) . ', ' . $key . ', ' . $array . ')';
+                }
+            }
+        }
         if (!$this->hasOptimizerSafeReflectedArguments($n, $e, $c)) {
             return false;
         }
@@ -1527,6 +1620,13 @@ trait FuncCallOptimizer
 
         $folded = $this->doFoldCountLiteral($e);
         if ($folded !== false) return $folded;
+        if ($this->usesNativeScalarStorage(Type::INT) && $this->isContextBuiltinCall($e, $n, 1, 1)) {
+            $args = $this->propertyProbeArguments($receiver->value) ?? $this->dimensionReadArguments($receiver->value);
+            if ($args !== null) {
+                $e->setAttribute(self::ATTR_LOWERED_TYPE, Type::INT);
+                return 'typephp_count_field(php::fn::count, ' . $args . ')';
+            }
+        }
         if (count($e->args) === 1
             && $receiver instanceof Node\Arg
             && $this->isVarExpr($receiver->value)
@@ -1563,6 +1663,7 @@ trait FuncCallOptimizer
         $funcDef = $this->functionDef;
         $list = [];
         foreach ($funcDef->argInfoList as $i => $argInfo) {
+            $this->assertStdContainerDoesNotEscapeNativeObjects($expr, $argInfo->name);
             if ($argInfo->variadic) {
                 $tmpVar = $this->addTmpVar(Type::ARRAY);
                 $this->addBeforeStmtLine($tmpVar . ' = ' . $this->genArray($list) . ';');
@@ -1586,6 +1687,7 @@ trait FuncCallOptimizer
                     return $argInfo->name . '.offsetGet(' . ($posInt - $i) . ')';
                 }
                 if ($i == $posInt) {
+                    $this->assertStdContainerDoesNotEscapeNativeObjects($expr, $argInfo->name);
                     return $argInfo->name;
                 }
             }
@@ -1649,9 +1751,11 @@ trait FuncCallOptimizer
         $list = [];
 
         foreach ($expr->args as $arg) {
-            foreach ($this->getCompactVariableNames($arg->value) as $variable) {
+            $names = CompactVariableNames::resolve($arg->value, $this->fatalError(...));
+            foreach ($names as $variable) {
                 $var = $variable->value;
-                if (!$this->hasVar($var) && $var !== 'this') {
+                $cVar = $this->escapeVarName($var);
+                if (!$this->hasVar($cVar) && $var !== 'this') {
                     $this->fatalError($variable, "Undefined variable `{$var}` in compact()");
                 }
                 if ($this->isSuperGlobal($var)) {
@@ -1662,53 +1766,11 @@ trait FuncCallOptimizer
                 if ($var === 'this' && empty($this->class)) {
                     $this->fatalError($expr, 'Cannot use compact("this") outside of class method');
                 }
-                $cVar = $this->escapeVarName($var);
                 $list[] = '{' . $key . '.str(), php::Var(' . $cVar . ')}';
             }
         }
 
         return 'php::Array{' . implode(', ', $list) . '}';
-    }
-
-    /** @return list<Node\Scalar\String_> */
-    private function getCompactVariableNames(Node\Expr $expression): array
-    {
-        if ($expression instanceof Node\Scalar\String_) {
-            return [$expression];
-        }
-        if (!$expression instanceof Node\Expr\Array_) {
-            $this->fatalError($expression, 'compact() names must be literal strings or literal arrays of names');
-        }
-
-        // Model the name array before flattening it. Duplicate keys overwrite
-        // earlier entries, so an overwritten name must not read a local slot.
-        $entries = [];
-        foreach ($expression->items as $item) {
-            if ($item === null || $item->byRef || $item->unpack) {
-                $this->fatalError($expression, 'compact() name arrays cannot contain references, holes or unpacking');
-            }
-            $names = $this->getCompactVariableNames($item->value);
-            if ($item->key === null) {
-                $entries[] = $names;
-                continue;
-            }
-            if ($item->key instanceof Node\Scalar\String_ || $item->key instanceof Node\Scalar\Int_) {
-                $key = $item->key->value;
-            } elseif ($item->key instanceof Node\Expr\UnaryMinus && $item->key->expr instanceof Node\Scalar\Int_) {
-                $key = -$item->key->expr->value;
-            } else {
-                $this->fatalError($item->key, 'compact() name array keys must be literal integers or strings');
-            }
-            $entries[$key] = $names;
-        }
-
-        $names = [];
-        foreach ($entries as $entry) {
-            foreach ($entry as $variable) {
-                $names[] = $variable;
-            }
-        }
-        return $names;
     }
 
     // =========================================================================

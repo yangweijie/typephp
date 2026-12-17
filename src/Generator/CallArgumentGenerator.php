@@ -271,6 +271,9 @@ trait CallArgumentGenerator
             // C++ ABI without changing observable call order.
             foreach ($sourceArgs as $sourceIndex => [$sourceArgIndex, $variadicName, $arg]) {
                 $typedParameter = $this->getArgInfoByIndex($functionDef, $sourceArgIndex);
+                if ($typedParameter?->callbackSignature !== null) {
+                    $this->checkCallbackArgument($arg, $typedParameter->callbackSignature);
+                }
                 $this->assertTypedArrayArgument($arg, $typedParameter, $typedParameter?->byRef ?? false, !$functionDef->stub);
                 if ($sourceIndex < $lastHoistingSourceIndex
                     && $arg instanceof Node\Arg
@@ -371,6 +374,44 @@ trait CallArgumentGenerator
         });
     }
 
+    // AsyncLowering captures values before launching a task. Passing a copy to
+    // a known reference parameter would silently discard a caller-visible write.
+    protected function validateAsyncArguments(Expr\StaticCall $start): void
+    {
+        $task = $start->args[0]->value;
+        $operands = $start->args[1]->value;
+        if (!$task instanceof Expr\ArrowFunction || !$operands instanceof Expr\Array_
+            || !$task->expr instanceof Expr\CallLike) {
+            throw new \LogicException('Invalid lowered async call');
+        }
+        $call = $task->expr;
+        if ($call instanceof Expr\MethodCall) {
+            // Resolve the receiver in the caller, before it becomes an untyped parameter.
+            $call = clone $call;
+            $call->var = $operands->items[0]->value;
+        }
+        $function = $this->resolveCalledFunctionDef($call);
+        $builtin = $call instanceof Expr\FuncCall && $call->name instanceof Node\Name
+            ? $this->resolveStaticFunctionCallTarget($call->name)['target'] : null;
+        foreach ($call->getArgs() as $index => $arg) {
+            if ($function !== null) {
+                $parameter = $arg->name === null
+                    ? $this->getArgInfoByIndex($function, $index)
+                    : $this->findParameterByName($function, $arg->name->name);
+                $byRef = $parameter?->byRef;
+            } elseif ($builtin !== null) {
+                $byRef = $arg->name === null
+                    ? $this->isReferenceArgument($builtin, '', $index)
+                    : $this->isReferenceNamedArgument($builtin, '', $arg->name->name);
+            } else {
+                continue;
+            }
+            if ($byRef) {
+                $this->fatalError($arg, 'async does not support reference arguments');
+            }
+        }
+    }
+
     protected function isReferenceArgument($funcName, $className, $argIndex): bool
     {
         $argInfo = $this->getAotCallArgInfo($funcName, $className, $argIndex);
@@ -428,6 +469,11 @@ trait CallArgumentGenerator
             return null;
         }
 
+        return $this->findParameterByName($functionDef, $argName);
+    }
+
+    private function findParameterByName(FunctionDef $functionDef, string $argName): ?ArgInfo
+    {
         $variadicArgInfo = null;
         foreach ($functionDef->argInfoList as $argInfo) {
             if ($argInfo->variadic) {
@@ -553,6 +599,64 @@ trait CallArgumentGenerator
         return $variadicParam !== null && $variadicParam->isPassedByReference();
     }
 
+    private function canBorrowCallTargets(Node ...$targets): bool
+    {
+        // Nano relies on the caller to keep the closure alive. A reference
+        // or a shared binding can also be replaced by the callee itself.
+        if ($this->isNanoPolicyMode()) {
+            return false;
+        }
+        foreach ($targets as $target) {
+            if ($target instanceof Node\Identifier) {
+                continue;
+            }
+            if (!$target instanceof Expr\Variable || !is_string($target->name) || $this->isSuperGlobal($target->name)) {
+                return false;
+            }
+            $name = $this->parseIdentifier($target);
+            if (!$this->hasLocalVar($name) || $this->hasScopeGlobalVar($name) || $this->hasStaticVar($name)
+                || Type::isAnyRefType($this->getRawVarType($name)) || !$this->context->canRefineObjectBinding($name)
+            ) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    /** @param list<Node\Arg|Node\VariadicPlaceholder> $args */
+    protected function callArgumentsMayRebindTarget(array $args, Node ...$targets): bool
+    {
+        foreach ($args as $arg) {
+            if (!$arg instanceof Node\Arg || $arg->unpack) {
+                return true;
+            }
+            $value = $arg->value;
+            // Check every operand. A cast or overloaded operation can re-enter PHP.
+            if ($value instanceof Expr\BinaryOp
+                && $this->getNativeType(Type::INT) === Type::INT
+                && $this->isPureNativeIntegerExpression($value)
+                && $this->canBorrowCallTargets(...$targets)
+            ) {
+                continue;
+            }
+            if (!($value instanceof Expr\Variable && is_string($value->name))
+                && !$value instanceof Node\Scalar\Int_
+                && !$value instanceof Node\Scalar\Float_
+                && !$value instanceof Node\Scalar\String_
+                && !($value instanceof Expr\ConstFetch && $this->isHoistSafeConstFetch($value))) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    protected function snapshotCallOperand(string $value): string
+    {
+        $snapshot = $this->addTmpVar(Type::VAR);
+        $this->materializeStatementTemporary($snapshot, 'php::copyValue(' . $value . ')');
+        return $snapshot;
+    }
+
     protected function parseCallArgs(
         array $args,
         string $funcName = '',
@@ -605,6 +709,9 @@ trait CallArgumentGenerator
                     );
                 }
                 $this->validateTypedArrayDynamicArgument($arg, $funcName, $className, $i);
+                if ($this->isVarExpr($arg->value)) {
+                    $this->assertStdContainerDoesNotEscapeNativeObjects($arg, $this->parseIdentifier($arg->value));
+                }
                 if ($arg->unpack) {
                     if ($hasNamedArg) {
                         $this->fatalError($arg, 'Cannot use argument unpacking after named arguments');
@@ -681,7 +788,12 @@ trait CallArgumentGenerator
                 if ($this->isVarExpr($arg->value)) {
                     $name = $this->parseIdentifier($arg->value);
                     if ($byRef) {
-                        $this->addPositionalCallArg($this->parseArgRefVar($arg, $name), $arrayArgsVar, $list_args, $forceArrayArgs);
+                        if (!$forceArrayArgs && $className === '' && !$preserveExistingReferences
+                            && $this->canPassBuiltinArrayRef($arg, $name, $funcName, $i, $args)) {
+                            $list_args[] = 'php::BuiltinArrayRef(' . $name . ').arg()';
+                        } else {
+                            $this->addPositionalCallArg($this->parseArgRefVar($arg, $name), $arrayArgsVar, $list_args, $forceArrayArgs);
+                        }
                         continue;
                     }
                     if (!$this->hasVar($name)) {
@@ -780,6 +892,35 @@ trait CallArgumentGenerator
         });
     }
 
+    /** Only a fixed VarList keeps the temporary reference alive through the call. */
+    private function canPassBuiltinArrayRef(Node\Arg $arg, string $name, string $function, int $index, array $args): bool
+    {
+        if ($this->getDirectArrayOperandType($arg->value, $name) !== Type::ARRAY
+            || $this->isStdContainer($name) || $this->getTypedArrayDefinition($arg->value) !== null
+            || $this->context->getMaterializedExpression($arg->value) !== null
+            || !$this->isInternalFunction($function) || $this->hasFunction($function)
+            || (Reflection::getFunction($function)?->getExtensionName() !== 'standard' && $function !== 'socket_select')) {
+            return false;
+        }
+        foreach ($args as $argument) {
+            if (!$argument instanceof Node\Arg || $argument->unpack || $argument->name !== null) {
+                return false;
+            }
+        }
+        // array_multisort interleaves array references and sort flags in
+        // untyped parameters. Here the actual argument is a fixed array.
+        if ($function === 'array_multisort') {
+            return true;
+        }
+        $type = Reflection::getFunctionParameter($function, $index)?->getType();
+        foreach ($type instanceof \ReflectionUnionType ? $type->getTypes() : [$type] as $member) {
+            if ($member instanceof \ReflectionNamedType && $member->getName() === 'array') {
+                return true;
+            }
+        }
+        return false;
+    }
+
     private function isExistingReferenceCallArg(Node\Arg $arg): bool
     {
         if (!$this->isVarExpr($arg->value)) {
@@ -871,18 +1012,21 @@ trait CallArgumentGenerator
     protected function parseCallArgValue(Node\Arg $arg): string
     {
         $this->assertExprCanBeUsedAsValue($arg->value, 'function argument');
-        if ($this->isVarExpr($arg->value)) {
-            $this->assertStdContainerDoesNotEscapeNativeObjects(
-                $arg,
-                $this->parseIdentifier($arg->value),
-            );
-        }
         $class = $this->detectClassOfExpr($arg->value);
         if ($class !== '' && $this->isNativeObjectClass($class)) {
             $this->fatalError(
                 $arg,
                 'Native objects cannot cross a dynamic PHP/ZendVM call boundary'
             );
+        }
+        // An immutable literal can initialize its argument slot directly.
+        // Its cached template has no receiver or runtime reads to snapshot.
+        if ($arg->value instanceof Expr\Array_ && !$this->bigintTypes && !$this->decimalTypes
+            && $this->context->getMaterializedExpression($arg->value) === null) {
+            $bindings = [];
+            if ($this->isCacheableArrayLiteral($arg->value, $bindings)) {
+                return $this->parseArg($arg);
+            }
         }
         // C++17 evaluates fixed argument array elements from left to right, but a
         // later argument may emit captured prelude statements while being lowered.

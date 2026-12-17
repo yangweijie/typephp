@@ -28,7 +28,7 @@ trait BinaryOpTrait
         $this->demoteAutoDecimalLiteralAgainstFloat($left, $right);
 
         // Preserve string operands; their conversion belongs to Zend at runtime.
-        $leftExpr  = $this->parseOrderedBinaryOperand($left);
+        $leftExpr  = $this->parseOrderedBinaryOperand($left, $right);
         $rightExpr = $this->parseOrderedBinaryOperand($right);
 
         $this->checkVarMustExist($left, $leftExpr);
@@ -124,7 +124,7 @@ trait BinaryOpTrait
 
         if (in_array($op, ['==', '!=', '<', '<=', '>', '>='], true)) {
             if (!$this->hasOnlyNativeScalarOperands($leftType, $rightType)) {
-                return $this->emitDynamicNumericBinaryOp($leftExpr, $rightExpr, $op, $right);
+                return $this->emitDynamicNumericBinaryOp($leftExpr, $rightExpr, $op, $left, $right);
             }
             // PHP compares a bool with another scalar as two booleans. This
             // differs from arithmetic, where C++ promotes bool to an integer.
@@ -140,7 +140,10 @@ trait BinaryOpTrait
         $this->guardLiteralDivisionByZero($left, $right, $op);
 
         if ($this->hasDynamicScalarOperand($leftType, $rightType)) {
-            return $this->emitDynamicNumericBinaryOp($leftExpr, $rightExpr, $op, $right);
+            if ($op === '+' && $this->getNativeScalarOperandType($left, $leftExpr) === Type::INT) {
+                return $this->emitIntegerLeftAdd($leftExpr, $rightExpr);
+            }
+            return $this->emitDynamicNumericBinaryOp($leftExpr, $rightExpr, $op, $left, $right);
         }
 
         // C++ integer-only operators require integral operands even when a
@@ -339,17 +342,36 @@ trait BinaryOpTrait
             : '((' . $left . ') ' . $op . ' (' . $right . '))';
     }
 
-    private function emitDynamicNumericBinaryOp(string $left, string $right, string $op, NodeAbstract $rightNode): string
-    {
+    private function emitDynamicNumericBinaryOp(
+        string $left,
+        string $right,
+        string $op,
+        NodeAbstract $leftNode,
+        NodeAbstract $rightNode,
+    ): string {
         $storage = $this->getNativeScalarOperandType($rightNode, $right);
         $comparison = in_array($op, ['<', '<=', '>', '>='], true);
         if (($comparison && in_array($storage, [Type::INT, Type::FLOAT], true))
             || ($storage === Type::INT && in_array($op, ['+', '-', '*'], true))) {
-            // Keep the LHS value capture and original operand evaluation points.
-            // The existing PHPX overloads retain widening and dynamic coercion.
-            return '((' . $this->captureDynamicOperand($left) . ') ' . $op . ' (' . $right . '))';
+            $captured = '((' . $this->captureDynamicOperand($left) . ') ' . $op . ' (' . $right . '))';
+            // Numeric locals cannot invoke a conversion handler. Keep the full
+            // snapshot lifetime for strings, objects and other dynamic values.
+            if (!$comparison && $leftNode instanceof Expr\Variable && $this->isPlainMixedLocal($leftNode, $left)
+                && ($rightNode instanceof Expr\Variable || $rightNode instanceof Node\Scalar\Int_)
+            ) {
+                return '(php::detail::ValueCapture::canBorrowNumber(' . $left . ') ? ((' . $left . ') ' . $op
+                    . ' (' . $right . ')) : ' . $captured . ')';
+            }
+            return $captured;
         }
         return $this->emitDynamicBinaryOp($left, $right, $op);
+    }
+
+    protected function emitIntegerLeftAdd(string $left, string $right): string
+    {
+        // Only the native operand can be passed directly. Keep the original
+        // RHS snapshot and operand order for coercion and object handlers.
+        return '((' . $left . ') + (' . $this->captureDynamicOperand($right) . '))';
     }
 
     private function captureDynamicOperand(string $expression): string
@@ -800,12 +822,22 @@ trait BinaryOpTrait
         return false;
     }
 
-    protected function parseOrderedBinaryOperand(NodeAbstract $expr): string
+    /** These operators produce independent values, never writable item/property views. */
+    protected function isArithmeticValue(NodeAbstract $expr): bool
+    {
+        return $expr instanceof BinaryOp\Plus || $expr instanceof BinaryOp\Minus
+            || $expr instanceof BinaryOp\Mul || $expr instanceof BinaryOp\Div;
+    }
+
+    protected function parseOrderedBinaryOperand(NodeAbstract $expr, ?NodeAbstract $next = null): string
     {
         if (($bool = $this->nativeBoolLiteral($expr)) !== null) {
             return $bool;
         }
-        return $this->parseOrderedOperand($expr, true);
+        // A trailing integer literal cannot observe or change the left result.
+        $inline = $next instanceof Node\Scalar\Int_ && $this->usesNativeScalarStorage(Type::INT)
+            && $this->isArithmeticValue($expr);
+        return $this->parseOrderedOperand($expr, true, inlineValue: $inline);
     }
 
     protected function parseOrderedOperand(
@@ -813,12 +845,23 @@ trait BinaryOpTrait
         bool $numeric,
         bool $forceMaterialize = false,
         bool $preserveReference = false,
+        bool $inlineValue = false,
     ): string
     {
         $this->assertExprCanBeUsedAsValue($expr, 'operand');
         if (!$forceMaterialize && !$this->shouldMaterializeOrderedOperand($expr)) {
             $value = $numeric ? $this->parseNumericIdentifier($expr) : $this->parseIdentifier($expr);
             return $this->normalizeNativeObjectValueExpr($expr, $value);
+        }
+
+        // Snapshot the bucket directly into the ordered operand. A later
+        // operand may replace the array or modify a referenced element.
+        if ($numeric && !$preserveReference && $expr instanceof Expr\ArrayDimFetch
+            && ($args = $this->mixedDimensionReadArguments($expr)) !== null) {
+            $tmpVar = $this->addTmpVar(Type::VAR);
+            $this->addBeforeStmtLine('typephp_read_dim_into(' . $tmpVar . ', ' . $args . ');');
+            $this->scheduleTemporaryCleanup($tmpVar);
+            return $tmpVar;
         }
 
         if ($expr instanceof Expr\PropertyFetch) {
@@ -840,6 +883,10 @@ trait BinaryOpTrait
             $tmpVar = $this->addObjectTmpVar($nativeClass);
         } else {
             $type = $preserveReference ? Type::VAR : $this->getOrderedOperandTmpType($expr, (string) $value);
+            // Keep the inner reads ordered and never delay a pending cleanup.
+            if ($inlineValue && $type === Type::VAR && $afterStmts === []) {
+                return $value;
+            }
             $tmpVar = $type === Type::ARRAY ? $this->addArrayValueTmpVar() : $this->addTmpVar($type);
         }
         if ($this->usesNativeScalarStorage($type)) {
@@ -963,6 +1010,30 @@ trait BinaryOpTrait
         }
     }
 
+    private function isDimArithmetic(Expr $expr): bool
+    {
+        return ($expr instanceof Expr\BinaryOp\Plus || $expr instanceof Expr\BinaryOp\Minus)
+            && $expr->left instanceof Expr\BinaryOp\Coalesce
+            && $expr->left->left instanceof Expr\ArrayDimFetch
+            && $expr->left->right instanceof Node\Scalar\Int_ && $expr->right instanceof Node\Scalar\Int_;
+    }
+
+    private function parseDimArithmetic(Expr\BinaryOp $expr): ?string
+    {
+        $left = $expr->left;
+        if (!$this->isDimArithmetic($expr) || !$this->usesNativeScalarStorage(Type::INT)
+            || $this->context->getMaterializedExpression($left) !== null
+            || $this->detectTypeOfExpr($left->right) !== Type::INT
+            || $this->detectTypeOfExpr($expr->right) !== Type::INT
+            || $this->getCoalesceResultType($left) !== Type::VAR
+            || ($args = $this->getArrayProbeArguments($left->left)) === null) {
+            return null;
+        }
+        $subtract = $expr instanceof Expr\BinaryOp\Minus ? 'true' : 'false';
+        return 'typephp_dim_arithmetic<' . $subtract . '>(' . $this->parseIdentifier($left->right)
+            . ', ' . $this->parseIdentifier($expr->right) . ', ' . $args . ')';
+    }
+
     protected function parseBinaryOpPlus(Expr\BinaryOp\Plus $expr): string
     {
         $python = $this->parsePythonBinaryOperator($expr);
@@ -970,7 +1041,8 @@ trait BinaryOpTrait
             return $python;
         }
 
-        return $this->tryParseFinalIntPropertyAddChain($expr)
+        return $this->parseDimArithmetic($expr)
+            ?? $this->tryParseFinalIntPropertyAddChain($expr)
             ?? $this->parseBinaryOp($expr->left, $expr->right, '+');
     }
 
@@ -1060,15 +1132,28 @@ trait BinaryOpTrait
 
     protected function parseBinaryOpConcat(Expr\BinaryOp\Concat $expr): string
     {
-        return $this->parseFlattenedConcat($expr);
+        // Keep ordinary binding/type validation before applying the proof.
+        // A constant result must not bypass TypePHP's static diagnostics.
+        $constant = $this->context->localStrings?->constant($expr);
+        $foldParts = $constant === null && $this->context->localStrings !== null
+            && !$this->shouldMaterializeOrderedOperand($expr);
+        $code = $this->parseFlattenedConcat($expr, [], $foldParts);
+        return $constant === null ? $code : $this->getLiteralString($constant);
     }
 
-    protected function parseFlattenedConcat(NodeAbstract $expr, array $prefixExpressions = []): string
+    protected function parseFlattenedConcat(NodeAbstract $expr, array $prefixExpressions = [], bool $foldParts = false): string
     {
         $items = [];
-        $this->flattenConcatExpr($expr, $items);
+        $this->flattenConcatExpr($expr, $items, $foldParts);
         if ($prefixExpressions === [] && ($packed = $this->tryPackConcat($items)) !== null) {
             return $packed;
+        }
+
+        if ($prefixExpressions === [] && ($typed = $this->tryIntegerConcat($items)) !== null) {
+            return $typed;
+        }
+        if ($prefixExpressions === [] && ($fields = $this->tryFieldConcat($expr, $items)) !== null) {
+            return $fields;
         }
 
         // C++ does not order regular function arguments. The two-argument
@@ -1132,9 +1217,14 @@ trait BinaryOpTrait
                 // may append captured prelude statements ahead of the entire
                 // concat expression; without it, those statements could
                 // overtake an earlier Call.
-                $snapshotEarlierRead = $index >= 1
-                    && $index < $lastHoistingIndex
-                    && $this->isSnapshotableVariableRead($item);
+                // A computed value (including an explicit string cast) is
+                // evaluated before the next operand. Only a bare CV can
+                // defer its first read until the second operand has run.
+                $snapshotEarlierRead = $index < $lastHoistingIndex
+                    && ($item instanceof Expr\Variable
+                        ? $index >= 1 && $this->isSnapshotableVariableRead($item)
+                        : !($item instanceof Node\Scalar\String_ || $item instanceof Node\Scalar\Int_
+                            || $item instanceof Node\Scalar\Float_));
                 $parsed = $this->parseOrderedOperand($item, false, $snapshotEarlierRead);
                 $stringStorage = $this->isConcatStringStorage($item, $parsed);
                 $allStringValues = $allStringValues && $stringStorage;
@@ -1166,11 +1256,140 @@ trait BinaryOpTrait
             )) . '})';
         }
 
+        // The operands are now string literals or String storage. Any calls
+        // have already run in order and their results live in temporaries.
+        if ($allStringValues && count($argList) === 2 && $expr instanceof Expr\BinaryOp\Concat) {
+            $expr->setAttribute(self::ATTR_CONCAT_STRING_PAIR, $argList);
+        }
         if ($useTwoOperandOverload && count($argList) === 2) {
             return Symbol::concat() . '(' . $argList[0] . ', ' . $argList[1] . ')';
         }
 
         return Symbol::concat() . '({' . implode(', ', $argList) . '})';
+    }
+
+    /**
+     * Each field is read and converted exactly once, before the following
+     * read can run a hook. In a binary CONCAT the first two operands are
+     * both fetched before conversion, so require a literal among them.
+     */
+    private function tryFieldConcat(NodeAbstract $expr, array $parts, ?string $target = null): ?string
+    {
+        if ($this->isWasiTarget() || $this->noLiteralStrings || count($parts) < 2 || count($parts) > 32
+            || $this->context->getMaterializedExpression($expr) !== null) {
+            return null;
+        }
+        $fields = [];
+        foreach ($parts as $i => $part) {
+            if ($this->context->getMaterializedExpression($part) !== null) {
+                return null;
+            }
+            if ($part instanceof Node\InterpolatedStringPart
+                || ($part instanceof Node\Scalar\String_ && !$part->hasAttribute('noLiteralString'))) {
+                continue;
+            }
+            if ($this->propertyProbeReceiver($part) !== null) {
+                $fields[$i] = $part;
+            } elseif (($args = $this->dimensionReadArguments($part)) !== null) {
+                $fields[$i] = 'typephp_dim_string(' . $args . ')';
+            } else {
+                return null;
+            }
+        }
+        if (!$fields || isset($fields[0], $fields[1])) {
+            return null;
+        }
+        for ($node = $expr; $node instanceof Expr\BinaryOp\Concat; $node = $node->left) {
+            if ($node->right instanceof Expr\BinaryOp\Concat) {
+                return null;
+            }
+        }
+        $code = '';
+        $args = [];
+        foreach ($parts as $i => $part) {
+            if (!isset($fields[$i])) {
+                $args[] = '&(' . $this->getLiteralString($part->value) . ')';
+                continue;
+            }
+            $value = is_string($fields[$i]) ? $fields[$i]
+                : 'typephp_property_string(' . $this->propertyProbeArguments($part) . ')';
+            $temp = $this->genTmpVarName();
+            $code .= 'const auto ' . $temp . ' = ' . $value . '; ';
+            $args[] = $temp . '.get()';
+        }
+        $list = '{' . implode(', ', $args) . '}';
+        $concat = 'php::concatParts(' . $list . ')';
+        if ($target === null) {
+            return '([&]() { ' . $code . 'return ' . $concat . '; }())';
+        }
+        return '([&]() { ' . $code . 'if (!php::tryAppendParts(' . $target . ', ' . $list . ')) { '
+            . $target . '.append(' . $concat . '); } }(), ' . $target . ')';
+    }
+
+    protected function isPureNativeIntegerExpression(Expr $expr): bool
+    {
+        if ($this->context->getMaterializedExpression($expr) !== null) {
+            return false;
+        }
+        if ($expr instanceof Expr\Variable && is_string($expr->name)) {
+            return $this->getNativeScalarOperandType($expr, $this->escapeVarName($expr->name)) === Type::INT;
+        }
+        // Inference on the outer expression alone cannot rule out a mixed
+        // operand, a conversion warning or a user-defined operation.
+        if ($expr instanceof BinaryOp\Plus || $expr instanceof BinaryOp\Minus || $expr instanceof BinaryOp\Mul
+            || $expr instanceof BinaryOp\BitwiseAnd || $expr instanceof BinaryOp\BitwiseOr
+            || $expr instanceof BinaryOp\BitwiseXor
+        ) {
+            return $this->isPureNativeIntegerExpression($expr->left)
+                && $this->isPureNativeIntegerExpression($expr->right)
+                && $this->detectTypeOfExpr($expr) === Type::INT;
+        }
+        return $expr instanceof Node\Scalar\Int_ && $this->detectTypeOfExpr($expr) === Type::INT;
+    }
+
+    /**
+     * Borrowing an earlier string requires every later read to be pure.
+     * Bound the stack space for PHPX's per-part decimal buffers.
+     * @param list<Expr|Node\InterpolatedStringPart> $parts
+     */
+    protected function tryIntegerConcat(array $parts): ?string
+    {
+        if ($this->isWasiTarget() || $this->getNativeType(Type::INT) !== Type::INT
+            || $this->noLiteralStrings || count($parts) < 2 || count($parts) > 32
+        ) {
+            return null;
+        }
+        $integers = [];
+        foreach ($parts as $index => $part) {
+            if ($this->context->getMaterializedExpression($part) !== null) {
+                return null;
+            }
+            if ($part instanceof Node\InterpolatedStringPart
+                || ($part instanceof Node\Scalar\String_ && !$part->hasAttribute('noLiteralString'))) {
+                continue;
+            }
+            if ($part instanceof Expr\Variable && is_string($part->name)
+                && $this->isConcatStringStorage($part, $this->escapeVarName($part->name))) {
+                continue;
+            }
+            $number = $part instanceof Expr\Cast\String_ ? $part->expr : $part;
+            if (!$this->isPureNativeIntegerExpression($number)) {
+                return null;
+            }
+            $integers[$index] = $number;
+        }
+        if ($integers === []) {
+            return null;
+        }
+        $args = [];
+        foreach ($parts as $index => $part) {
+            if (isset($integers[$index])) {
+                $args[] = $this->parseOrderedOperand($integers[$index], false);
+            } else {
+                $args[] = '&(' . $this->parseExpr($part) . ')';
+            }
+        }
+        return 'php::concatParts({' . implode(', ', $args) . '})';
     }
 
     private function isConcatStringStorage(NodeAbstract $expr, string $value): bool
@@ -1236,11 +1455,18 @@ trait BinaryOpTrait
         return $this->convertExprToStringByType($expr, $type);
     }
 
-    protected function flattenConcatExpr(NodeAbstract $expr, array &$items): void
+    protected function flattenConcatExpr(NodeAbstract $expr, array &$items, bool $foldParts = false): void
     {
         if ($expr instanceof Expr\BinaryOp\Concat) {
-            $this->flattenConcatExpr($expr->left, $items);
-            $this->flattenConcatExpr($expr->right, $items);
+            // Preserve maximal constant subtrees before flattening a mixed
+            // expression. Validate their reads without changing the source AST.
+            if ($foldParts && ($constant = $this->context->localStrings?->constant($expr)) !== null) {
+                $this->parseFlattenedConcat($expr);
+                $items[] = new Node\Scalar\String_($constant, $expr->getAttributes());
+                return;
+            }
+            $this->flattenConcatExpr($expr->left, $items, $foldParts);
+            $this->flattenConcatExpr($expr->right, $items, $foldParts);
         } else {
             $items[] = $expr;
         }
@@ -1350,6 +1576,22 @@ trait BinaryOpTrait
         return $this->parseOrderedOperand($expr, false);
     }
 
+    private function compareFieldLiteral(Expr\BinaryOp $expr, bool $strict): ?string
+    {
+        $literal = $expr->right;
+        if (!$literal instanceof Node\Scalar\String_ || (!$strict && is_numeric($literal->value))) {
+            return null;
+        }
+        if (($args = $this->propertyProbeArguments($expr->left)) !== null) {
+            return 'typephp_compare_property<' . ($strict ? 'true' : 'false') . '>('
+                . $this->parseCompareExpr($literal) . ', ' . $args . ')';
+        }
+        if (!$strict && ($read = $this->copyDimensionValue($expr->left)) !== null) {
+            return 'typephp_equals_literal(' . $read . ', ' . $this->parseCompareExpr($literal) . ')';
+        }
+        return null;
+    }
+
     protected function parseBinaryOpEqual(Expr\BinaryOp\Equal $expr): string
     {
         $pythonOperator = $this->parsePythonBinaryOperator($expr);
@@ -1359,7 +1601,8 @@ trait BinaryOpTrait
         if ($this->hasOnlyNativeScalarOperands($this->detectTypeOfExpr($expr->left), $this->detectTypeOfExpr($expr->right))) {
             return $this->parseBinaryOp($expr->left, $expr->right, '==');
         }
-        return $this->genBigNumericCmp($expr, ' == 0')
+        return $this->compareFieldLiteral($expr, false)
+            ?? $this->genBigNumericCmp($expr, ' == 0')
             ?? 'php::equals(' . $this->parseCompareExpr($expr->left) . ', ' . $this->parseCompareExpr($expr->right) . ')';
     }
 
@@ -1371,6 +1614,9 @@ trait BinaryOpTrait
         }
         if ($this->hasOnlyNativeScalarOperands($this->detectTypeOfExpr($expr->left), $this->detectTypeOfExpr($expr->right))) {
             return $this->parseBinaryOp($expr->left, $expr->right, '!=');
+        }
+        if (($comparison = $this->compareFieldLiteral($expr, false)) !== null) {
+            return '!' . $comparison;
         }
         return $this->genBigNumericCmp($expr, ' != 0')
             ?? '!php::equals(' . $this->parseCompareExpr($expr->left) . ', ' . $this->parseCompareExpr($expr->right) . ')';
@@ -1387,6 +1633,19 @@ trait BinaryOpTrait
             return $pythonOperator;
         }
         $this->demoteAutoDecimalLiteralAgainstFloat($expr->left, $expr->right);
+        if (($comparison = $this->compareFieldLiteral($expr, true)) !== null) {
+            return $comparison;
+        }
+        // No mutation can intervene between a single offset read and a
+        // literal comparison. Consume the read within this full expression.
+        if ($expr->left instanceof Expr\ArrayDimFetch && $expr->right instanceof Node\Scalar\String_
+            && $this->isVarExpr($expr->left->var)
+            && $this->detectTypeOfExpr($expr->left) === Type::VAR
+            && $this->getArrayProbeArguments($expr->left) !== null
+        ) {
+            $read = $this->parseArrayDimFetchRead($expr->left);
+            return 'php::sameString(' . $this->captureDynamicOperand($read) . ', ' . $this->parseCompareExpr($expr->right) . ')';
+        }
         $left  = $this->parseCompareExpr($expr->left);
         $right = $this->parseCompareExpr($expr->right);
         $leftIsNative = $this->isNativeObjectClass($this->detectClassOfExpr($expr->left));
@@ -1710,6 +1969,7 @@ trait BinaryOpTrait
     protected function parseBinaryOpMinus(Expr\BinaryOp\Minus $expr): string
     {
         return $this->parsePythonBinaryOperator($expr)
+            ?? $this->parseDimArithmetic($expr)
             ?? $this->parseBinaryOp($expr->left, $expr->right, '-');
     }
 

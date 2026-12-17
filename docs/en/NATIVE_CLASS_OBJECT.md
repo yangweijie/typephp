@@ -1,5 +1,7 @@
 # Native Class Object Design and Implementation
 
+This document uses Native Class Object for an instance of a Native Class. The [glossary](GLOSSARY.md) calls this a Native Object.
+
 > Status: the core design is implemented and is undergoing final end-to-end validation. Fixed layout, Native Call, precise tracing GC,
 > construction/cloning/destruction, Trait, Getter/Setter, Property Hook, abstract classes, single inheritance, limited virtual dispatch,
 > compile-time Interface contracts, and project-level global slot pre-discovery have all landed. Item-by-item implementation evidence is in
@@ -26,7 +28,7 @@ This capability is not an automatic optimization mode for ordinary classes, nor 
 7. Static features such as Getter, Setter, and Property Hook can be inlined by the C++ compiler.
 8. The Native Class compiler implementation lives in a separate directory, to avoid scattering special rules throughout the existing compiler code.
 9. Do not sacrifice the performance and maintainability of the main path for compatibility with a small number of ZendVM-dependent features.
-10. All properties must have explicitly declared types; inferring property layout from first assignment is forbidden.
+10. Instance properties require explicit types to determine the object layout.
 11. Besides `bool`, `int`, and `float`, properties may hold legal and supported PHP/TypePHP types such as string, array, object, Stream, and mixed.
 
 ## 3. Non-Goals
@@ -187,7 +189,7 @@ The inheritance graph must be topologically sorted before generating structs. Na
 
 ## 6. Property Types and Storage
 
-Every physical property of a Native Class must have an explicit type:
+Every instance field of a Native Class must have an explicit type:
 
 ```php
 #[Native]
@@ -247,7 +249,7 @@ Fixed-width scalar names apply only to Native Class properties. They select fiel
 
 PHP itself does not allow `resource` as a property type; stream resources in TypePHP should be declared with the existing `Stream` pseudo-type. Types that PHP itself forbids in property declarations, such as `void`, `never`, and `callable`, are likewise forbidden in Native Class.
 
-The following types are explicitly forbidden as Native Class property types:
+The following types are forbidden as Native Class instance property types:
 
 - `Box`
 - `std\array`
@@ -466,7 +468,7 @@ static void trace_a(void *ptr, NativeMarkVisitor &visitor) {
 
 `php::Str`, `php::Array`, `php::Object`, `php::Var`, and Stream fields are managed by Zend reference counting, but they cannot hold Native Objects in reverse, so the Native GC does not need to scan them deeply.
 
-Forbidding Native Objects from entering PHP Array, Box, and Zend Object is an important condition for keeping the Native object graph closed and precisely traversable. Local Std Containers are an exception: when the element type is explicitly written as a Native Class, the container directly holds typed Native pointers and is traversed by a separate container Root Frame during the GC marking phase. This Root Frame tracks the container rather than the element addresses, so vector/map reallocation does not create dangling roots.
+Forbidding Native Objects from entering PHP Array, Box, and Zend Object is an important condition for keeping the Native object graph closed and precisely traversable. Local Std Containers and Native Class static containers are an exception. When the element type is explicitly written as a Native Class, the container directly holds typed Native pointers and is traversed by a separate container Root Frame during the GC marking phase. This Root Frame tracks the container rather than the element addresses, so vector/map reallocation does not create dangling roots.
 
 ### 8.3 Root Management
 
@@ -837,9 +839,59 @@ The first version forbids a Native Object from being:
 - Used as the receiver of dynamic callbacks such as `call_user_func()`.
 - Saved into ZendVM global variables or object properties.
 
-Box cannot hold Native Objects. Std Containers cannot be Native Class properties, but local `std::array`, `std::vector`, `std::map`, and `std::orderedMap` can use a concrete `NativeClass::class` as the value type and hold that class or its Native subclasses. Ordinary PHP arrays still cannot hold Native Objects.
+Box cannot hold Native Objects. Local and Native Class static containers of types `std::array`, `std::vector`, `std::map`, and `std::orderedMap` can use a concrete `NativeClass::class` as the value type and hold that class or its Native subclasses. Ordinary PHP arrays still cannot hold Native Objects.
 
-TypePHP's current Std Containers themselves are only allowed as local variables inside functions, not as global/static, so there is no long-term container ownership that needs separate design for Native elements. A Native-element Std Container further requires it to be a top-level local variable of the function. The compiler generates a `NativeContainerRootFrame` matching its lexical lifetime for that local container; therefore it cannot be saved to global/static, Zend or Native properties, PHP arrays, and cannot be returned, taken by reference, captured into a Closure/arrow function, or converted via `toArray()`/`toAny()`. All of the above would make the raw-pointer-holding `StdContainerBox` outlive the root frame, and must be uniformly rejected at compile time. Reading or writing a single typed Native element still stays within the Native pointer model and does not constitute container escape.
+For a local container, a top-level variable in the creating function owns the C++ storage and its GC root. Direct calls to functions and methods can pass the container through `std::array<T, N>`, `std::vector<T>`, `std::map<K, T>` or `std::orderedMap<K, T>` parameters. The container kind, key type, element class and array dimensions must match exactly. Omit `&`.
+
+```php
+#[Native]
+class Foo { public int $value; }
+
+function bar(std::map<string, Foo> $map): void
+{
+    echo $map['user']->value;
+}
+
+function main(): void
+{
+    $map = std::map<string, Foo>();
+    $obj = new Foo();
+    $obj->value = 2009;
+    $map['user'] = $obj;
+    bar($map); // 2009
+}
+```
+
+`bar` receives a `php::StdMap<php::Str, php_foo *> &`. If `baz` declares the same parameter contract, `bar` can call `baz($map)` repeatedly. Each call shares the same container and the caller sees mutations. The original GC root traces the current elements throughout the call.
+
+### Static containers on Native Classes
+
+Using `Foo` and `bar` from the previous example, declare a static container on a Native Class. A direct call shares the container, so mutations remain visible to the caller.
+
+```php
+#[Native]
+class Registry
+{
+    public static std::map<string, Foo> $map;
+}
+
+function main(): void
+{
+    $user = new Foo();
+    $user->value = 2009;
+    Registry::$map['user'] = $user;
+    bar(Registry::$map); // 2009
+    unset(Registry::$map['user']);
+}
+```
+
+All four generic containers accept a concrete Native element class. Omit the default value. Each request starts with empty maps and vectors. Fixed arrays start with `null` elements. A request GC root traces the current contents after the writing function returns. Each request registers a fresh GC root.
+
+In **PHP-FPM extension mode**, a worker can serve many requests. PHPX blocks access before freeing Native objects. After `php::request_shutdown()` returns, the module clears all keys and values and reuses the empty containers. Vectors retain capacity, hash maps typically retain buckets, ordered maps release their nodes, and fixed arrays reset each element to `null`. Large containers can add cleanup time to each request and keep a worker's memory usage high. A regular `bin` program has one request and performs this cleanup once at process exit.
+
+Use a named class, `self::` or `parent::`. A subclass shares inherited storage unless it redeclares the property. The compiler supports indexed access, `count`, by-value `foreach` and direct calls with exactly matching parameter types. It rejects replacement, PHP references and `unset` of the entire container, dynamic property names and late static binding with `static::`.
+
+The compiler rejects `$map->toAny()`, `std::any($map)` and Box conversions. `std::list<T>` and `std::dict<K, V>` use PHP arrays, so they cannot store `$map` even with a `any` value type. The compiler also rejects storage in globals, function statics, instance properties or Zend class properties. It also rejects returns, closure captures, PHP references and dynamic ZendVM calls.
 
 Any behavior crossing the ZendVM boundary should throw a FatalError at compile time. The compiler must not silently box or degrade, because that makes the performance model unpredictable.
 
@@ -861,7 +913,7 @@ point->x = 1.0;
 echo(point->x);
 ```
 
-All physical properties must explicitly declare a type. The first version does not support dynamic properties, string property names, `__get()`, or `__set()`.
+All instance fields must explicitly declare a type. The first version does not support dynamic properties, string property names, `__get()`, or `__set()`.
 
 Visibility is checked only at compile time; no runtime access-control metadata is generated.
 
@@ -890,6 +942,36 @@ The compiler must perform static permission checks at the following locations:
 - Compiler-generated helper code.
 
 Native Object cannot enter dynamic calls, Reflection, or the ZendVM, so there is no legitimate runtime entry to bypass visibility. Handwritten C++ code that directly accesses fields is outside the TypePHP language compatibility scope.
+
+### 11.2 AOT-only static properties
+
+The declaring class and property name identify a request-scoped symbol shared by all instances. It occupies no space in a Native Object. Only TypePHP AOT code can address the slot. Loading the extension creates no corresponding Zend class, static property or `$GLOBALS` entry for PHP code or reflection to access.
+
+```php
+#[Native]
+class State
+{
+    public static int $calls = 0;
+    public static float $weight = 1.5;
+    public static array $events = [];
+    public static mixed $context;
+    public static ?stdClass $options = null;
+    public static ?State $current = null;
+}
+
+function update(): void
+{
+    State::$calls++;
+    State::$events[] = State::$calls;
+    State::$context = 'ready';
+    State::$options = new stdClass();
+    State::$current = new State();
+}
+```
+
+Static properties accept supported TypePHP property types. An omitted type uses `php::Var`. A concrete class name, `self::` and `parent::` respect visibility. A subclass shares inherited storage. A compatible redeclaration owns a separate slot. Names must be known at compile time. PHP references to the slot and late static binding with `static::` are unsupported.
+
+Native GC does not manage the slot itself. Scalars are stored by value. Strings, arrays, ordinary PHP objects and dynamic values use PHPX reference counting and are released at request shutdown. A Native Object pointer slot is a request root so a reachable object survives collection. Std containers of Native objects are cleared and reused as described in the static container example above.
 
 ## 12. Getter, Setter, and Generator Annotations
 
@@ -1257,10 +1339,12 @@ Explicit conversion makes the allocation cost and the object-graph conversion bo
 | Native Object as PHP array key | Not supported; compile-time FatalError |
 | Native Object as `[]` receiver | When implementing `ArrayAccess`, supports direct read/write, append, `isset`, `empty`, `??`, and `unset`; directly generates Native `offset*()` calls |
 | Native `ArrayAccess` element indirect modification | `++/--`, compound assignment, `??=`, nested writes, property writes, and taking references not supported; compile-time FatalError |
-| Box/Std Container properties | Not supported |
+| Box/Std Container instance properties | Not supported |
+| Native Class static properties | AOT access only, with per-request initialization and cleanup |
 | Box holding Native Object | Not supported |
 | Local Std Container holding Native Object | Only supports function top-level local variables and concrete Native class value types; the container Root Frame participates in GC tracing |
-| Native-element Std Container converted to PHP array/mixed or used as a PHP parameter | Not supported; raw pointers must not cross the ZendVM value boundary |
+| Native Class static Std Container | Per-request storage and tracing of Native elements, indexed access and direct calls |
+| Passing a Std Container with Native elements | Direct calls with exactly matching container types use C++ references |
 | Native Class property circular references | Supported, pointer fields plus Native tracing GC |
 | TypePHP global/static local | Supported; ZTS uses thread-local request roots, RSHUTDOWN cleanup |
 | `$GLOBALS` access to Native global | Literal or compile-time-evaluable string constants map to the same C++ slot; dynamic keys do not support Native Object |

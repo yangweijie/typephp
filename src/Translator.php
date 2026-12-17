@@ -48,6 +48,7 @@ use TypePhp\Build\WasmInterfaceGenerator;
 use TypePhp\Config\ProjectYamlLoader;
 use TypePhp\Diagnostics\CompileTimeAttributeDiagnostic;
 use TypePhp\Entity\ArgInfo;
+use TypePhp\Entity\ArrayInitPlan;
 use TypePhp\Entity\ClassDef;
 use TypePhp\Entity\ClassLikeDef;
 use TypePhp\Entity\ConstantDef;
@@ -63,6 +64,7 @@ use TypePhp\Exception\SyntaxError;
 use TypePhp\Exception\TestError;
 use TypePhp\Generator\DefaultArgumentGenerator;
 use TypePhp\Generator\LibraryImportStubGenerator;
+use TypePhp\Generator\StringLiteralGenerator;
 use TypePhp\Generator\Symbol;
 use TypePhp\Metadata\Constants;
 use TypePhp\Platform\Android;
@@ -97,7 +99,7 @@ class Translator extends Preprocessor
     use ResourceCompilationTrait;
     use ClassConstantValueTrait;
 
-    public const string VERSION = '0.10.0';
+    public const string VERSION = '0.11.0';
     public const string APP_NAME = 'TypePHP Compiler (AOT)';
     protected bool $hasExplicitOutput = false;
 
@@ -1349,6 +1351,14 @@ class Translator extends Preprocessor
         // Only the generated module entry allocates request-cache storage.
         // Keep <new> out of the shared PCH dependency set used by every source.
         $code .= '#include <new>' . PHP_EOL;
+        $nativeStatics = $this->nativeStaticProperties($this->getNativeObjectClassesInDeclarationOrder());
+        $staticContainers = array_filter(
+            $nativeStatics,
+            fn (PropertyDef $property): bool => $this->isNativeObjectClass($property->stdContainer['class'] ?? ''),
+        );
+        if ($staticContainers !== []) {
+            $code .= '#include <typephp_native_static.h>' . PHP_EOL;
+        }
 
         if ($this->isSapiBuild()) {
             $code .= '#include <typephp_opcode_table.h>' . PHP_EOL;
@@ -1439,8 +1449,24 @@ class Translator extends Preprocessor
             . max(1, $this->getStableIdRegistry()->capacity('function-resolution')) . ']{};' . PHP_EOL;
         $code .= $this->getIndent() . 'php::Var literal_array_map['
             . max(1, $this->getStableIdRegistry()->capacity('literal-array')) . '];' . PHP_EOL;
+        // Native static slots have no Zend property offset or symbol-table
+        // entry. Request storage owns ordinary PHPX values and scalar defaults.
+        foreach ($nativeStatics as $symbol => $property) {
+            if (!isset($staticContainers[$symbol])) {
+                $code .= $this->getIndent() . $this->nativeStaticPropertyType($property) . ' ' . $symbol . '{};' . PHP_EOL;
+            }
+        }
         $code .= '};' . PHP_EOL;
         $code .= 'static THREAD_LOCAL php_request_cache_storage *php_request_cache = nullptr;' . PHP_EOL;
+        foreach ($nativeStatics as $symbol => $property) {
+            $type = $this->nativeStaticPropertyType($property);
+            $slot = 'php_request_cache->' . $symbol;
+            if (isset($staticContainers[$symbol])) {
+                $code .= 'static THREAD_LOCAL php::NativeStaticContainer<' . $type . '> ' . $symbol . ';' . PHP_EOL;
+                $slot = $symbol . '.get()';
+            }
+            $code .= $type . ' &get_' . $symbol . '() { return ' . $slot . '; }' . PHP_EOL;
+        }
         if ($this->isBuildModeLib()) {
             // A dependency can be shared by several consumers (including a
             // diamond of libraries). Its request state has one owner per edge.
@@ -1549,14 +1575,17 @@ CODE;
 
         $code .= "// literal strings \n";
         if ($this->literalStrings) {
-            $code .= 'static ' . Type::STR . ' ' . self::LITERAL_STRINGS . '[] = {' . PHP_EOL;
+            $literalArrayCode = 'static ' . Type::STR . ' ' . self::LITERAL_STRINGS . '[] = {' . PHP_EOL;
+            $strings = new StringLiteralGenerator();
             foreach ($this->literalStrings as $str => $index) {
                 // PHP converts canonical integer-string array keys (for
                 // example "0" and "-1") to int. literalStrings only accepts
                 // strings, so restore the original key type at this boundary.
-                $code .= Type::STR . '{ZEND_STRL("' . $this->escapeString((string) $str) . '"), true}, // [' . $index . ']' . PHP_EOL;
+                $value = $strings->emit((string) $str, self::LITERAL_STRINGS . '_bytes_' . $index);
+                $literalArrayCode .= Type::STR . '{ZEND_STRL(' . $value . '), true}, // [' . $index . ']' . PHP_EOL;
             }
-            $code .= '};' . PHP_EOL . PHP_EOL;
+            $literalArrayCode .= '};' . PHP_EOL . PHP_EOL;
+            $code .= $strings->declarations() . $literalArrayCode;
             $code .= 'ZEND_ATTRIBUTE_CONST ' . Type::STR . ' &'
                 . self::LITERAL_STRING_GETTER . '(uint32_t index) noexcept {' . PHP_EOL;
             $code .= $this->getIndent() . 'return ' . self::LITERAL_STRINGS . '[index];' . PHP_EOL;
@@ -1799,6 +1828,23 @@ CODE;
             $code .= 'php::initGlobal(' . $this->genCharPtr($name) . ', ' . $this->escapeGlobalVar($name) . ');' . PHP_EOL;
         }
 
+        foreach ($nativeStatics as $symbol => $property) {
+            $slot = 'php_request_cache->' . $symbol;
+            if ($property->type === Type::OBJECT && $this->isNativeObjectClass($property->class)) {
+                $code .= 'php::nativeGcRegisterRequestRoot(&' . $slot . ');' . PHP_EOL;
+            } elseif ($property->stdContainer !== null) {
+                $initial = $this->getStdContainerDefaultValueExpr($property->stdContainer['type']);
+                if ($initial !== null) {
+                    $code .= 'php::initializeStdContainer(' . $slot . ', ' . $initial . ');' . PHP_EOL;
+                }
+            } elseif ($property->default !== null) {
+                $plan = $property->arrayInitPlan ?? new ArrayInitPlan(
+                    $property->default, $property->defaultInit, $property->defaultClean,
+                );
+                $code .= $this->wrapArrayInitPlan($plan, $slot . ' = ' . $plan->expr . ';' . PHP_EOL);
+            }
+        }
+
         $code .= '// static property ' . PHP_EOL;
         foreach ($this->symbols->classes() as $classDef) {
             // Traits are never instantiated on their own; their static properties
@@ -1808,7 +1854,7 @@ CODE;
             // "Accessing static trait property" deprecation when the value is read
             // through `self::` from a consuming class. Skip traits here; the
             // consuming classes still initialise their own (flattened) copies.
-            if ($classDef->trait) {
+            if ($classDef->trait || $classDef->nativeObject) {
                 continue;
             }
             foreach ($classDef->properties as $property) {
@@ -1907,6 +1953,9 @@ CODE;
             }
             $code .= 'return FAILURE;' . PHP_EOL . '}' . PHP_EOL;
         }
+        foreach ($staticContainers as $symbol => $property) {
+            $code .= $symbol . '.requestInit();' . PHP_EOL;
+        }
         $code .= 'module_init();' . PHP_EOL;
 
         $embeddedEntryCode = '';
@@ -1925,12 +1974,12 @@ CODE;
             $entryFile = $entryFunction->sourceFile;
             $entryFileArg = $this->genCharPtr($entryFile, true);
             $entryLineOffset = max(0, $entryFunction->startLine - 1);
-            if (count($entryFunction->argInfoList) == 2) {
-                $entryScript = 'global $argc, $argv; main($argc, $argv);';
-            } else {
-                $entryScript = 'main();';
-            }
-
+            $withArguments = count($entryFunction->argInfoList) === 2;
+            $entryScript = $withArguments ? 'global $argc, $argv; ' : '';
+            $arguments = $withArguments ? '$argc, $argv' : '';
+            $entryScript .= $this->asyncComponents !== []
+                ? '\TypePhp\Async\Driver::runMain("main", [' . $arguments . ']);'
+                : 'main(' . $arguments . ');';
             $entryScriptArg = $this->genCharPtr($entryScript, true);
             if ($entryLineOffset > 0) {
                 // entryLineOffset is main()'s source start line minus one. The
@@ -1969,6 +2018,9 @@ CODE;
             $code .= 'return SUCCESS;' . PHP_EOL . '}' . PHP_EOL;
         }
         $code .= 'php::request_shutdown();' . PHP_EOL;
+        foreach ($staticContainers as $symbol => $property) {
+            $code .= $symbol . '.requestShutdown();' . PHP_EOL;
+        }
         // Cleanup can run user destructors that still need this module's
         // caches and imported libraries. Release the dependencies afterwards.
         $code .= 'module_clean();' . PHP_EOL;
@@ -2015,9 +2067,9 @@ CODE;
             $code .= '}' . PHP_EOL;
         }
 
-        // Runtime requirements are declared explicitly in project YAML. Source
-        // analysis is used separately to select php-builder extension sources.
-        $extensionDependencies = $this->extensionDependencies;
+        // Only declared dependencies and required language runtimes belong
+        // in the Zend module table. General inference is specific to php-builder.
+        $extensionDependencies = $this->getExtensionDependencies();
         if ($extensionDependencies === []) {
             $moduleHeader = '    STANDARD_MODULE_HEADER,';
         } else {
@@ -2121,7 +2173,7 @@ CODE;
      */
     private function resolvePhpBuilderExtensions(): array
     {
-        $dependencies = $this->extensionDependencies;
+        $dependencies = $this->getExtensionDependencies();
         $seen = [];
         $sourceIndex = $this->isPhpBuilderBuild() && $this->sapiPhpSourceDirectory !== null
             ? PhpSourceExtensionIndex::forSource($this->sapiPhpSourceDirectory)
@@ -2184,11 +2236,6 @@ CODE;
     public function getModuleName(): string
     {
         return Constants::EXTENSION_PREFIX . $this->targetName;
-    }
-
-    public function getProjectNamespace(): string
-    {
-        return Constants::CPP_PROJECT_NAMESPACE_PREFIX . $this->targetName;
     }
 
     /**
@@ -6200,8 +6247,8 @@ CODE;
             $typeA = $paramA->type ? $this->typeNodeToString($paramA->type) : null;
             $typeB = $paramB->type ? $this->typeNodeToString($paramB->type) : null;
             if ($typeA !== $typeB
-                || $this->parseStdParameterDefinition($paramA) !== $this->parseStdParameterDefinition($paramB)
-                || $this->parseTypedArrayParameterDefinition($paramA) !== $this->parseTypedArrayParameterDefinition($paramB)) {
+                || $this->parseContainerDeclaration($paramA) !== $this->parseContainerDeclaration($paramB)
+                || $this->parseCallbackSignature($paramA) !== $this->parseCallbackSignature($paramB)) {
                 $this->fatalError(
                     $classStmt,
                     "Trait `{$traitA}` and Trait `{$traitB}` define the same abstract method `{$methodName}` " .
@@ -6744,6 +6791,20 @@ CODE;
         return $code;
     }
 
+    private function canCopyFrameArgumentsDirectly(FunctionDef $function): bool
+    {
+        // Argument expressions may be evaluated in any order in C++. Only
+        // plain by-value reads can cross each other without observable effects.
+        foreach ($function->argInfoList as $arg) {
+            if ($arg->type !== Type::VAR || (!$arg->undeclared && !$arg->explicitMixed)
+                || $arg->byRef || $arg->variadic || $arg->hasDefaultValue()
+                || $arg->typeCheck || $arg->stdContainer !== null) {
+                return false;
+            }
+        }
+        return true;
+    }
+
     protected function genWrapperFunctionArgs(
         string $fn,
         FunctionDef $functionDef,
@@ -6771,7 +6832,12 @@ CODE;
 
         $callParams = '';
         $refWrapVars = [];
+        $copyDirectly = $this->canCopyFrameArgumentsDirectly($functionDef);
         foreach ($functionDef->argInfoList as $k => $argInfo) {
+            if ($copyDirectly) {
+                $callParams .= 'php::copyValue(php::getCallArgView(' . $k . ')),';
+                continue;
+            }
             $var = 'arg_' . $argInfo->name;
             if ($argInfo->variadic) {
                 $cppCode .= $this->getIndent() . Type::ARRAY . ' ' . $var . ';' . PHP_EOL;
@@ -6805,6 +6871,10 @@ CODE;
                 } else {
                     if ($argInfo->byRef) {
                         $argExpr = 'php::getCallArgByRef(' . $k . ')';
+                    } elseif ($this->isStrictScalarType($argInfo->type)) {
+                        // The check and conversion finish before the next
+                        // argument. Only the native or owning value escapes.
+                        $argExpr = 'php::getCallArgView(' . $k . ')';
                     } else {
                         $argExpr = 'php::getCallArg(' . $k . ')';
                     }
@@ -6814,12 +6884,10 @@ CODE;
                 $expr = '';
                 if (Type::isTypedRefType($argInfo->type)) {
                     $referencedType = Type::getReferencedType($argInfo->type);
-                    $refVar = 'ref_' . $var;
                     $wrapVar = 'wrap_' . $var;
                     $refWrapVars[] = $wrapVar;
-                    $cppCode .= $this->getIndent() . Type::REF . ' ' . $refVar . ' = ' . $argExpr . ';' . PHP_EOL;
                     $cppCode .= $this->getIndent() . 'php::RefWrap<' . $referencedType . '> '
-                        . $wrapVar . '(' . $refVar . ');' . PHP_EOL;
+                        . $wrapVar . '(' . $argExpr . ');' . PHP_EOL;
                     $cppCode .= $this->getIndent() . $cppType . ' ' . $var . ' = '
                         . $wrapVar . '.typed();' . PHP_EOL;
                 } elseif ($this->isStrictScalarType($argInfo->type)) {
@@ -6831,7 +6899,9 @@ CODE;
                         $displayName,
                         (string) ($k + 1)
                     );
-                    $expr = $this->convertExprFromType($argInfo->type, $rawVar);
+                    $expr = $argInfo->type === Type::STR
+                        ? 'php::toStringExact(' . $rawVar . ')'
+                        : $this->convertExprFromType($argInfo->type, $rawVar);
                 } elseif ($argInfo->type === Type::OBJECT && $declaredClass === '' && $argInfo->typeCheck) {
                     $expr = $this->convertCompositeObjectArgument($argExpr, $argInfo, $displayName, $k);
                 } elseif ($argInfo->type === Type::OBJECT && $declaredClass !== '') {
@@ -6943,7 +7013,10 @@ CODE;
         $name = $classDef->getNamespacedName();
         $cppCode = 'ZEND_METHOD(' . $name . ', ' . $methodDef->name . ') {' . PHP_EOL;
         $this->indentLevel++;
-        $cppCode .= $this->getIndent() . Type::OBJECT . ' this_(&execute_data->This);' . PHP_EOL;
+        $receiver = ($methodDef->flags & Modifiers::STATIC)
+            ? 'typephp_static_method_scope(execute_data)'
+            : '&execute_data->This';
+        $cppCode .= $this->getIndent() . Type::OBJECT . ' this_(' . $receiver . ');' . PHP_EOL;
         $this->indentLevel--;
         $fn = self::PREFIX . $this->getNativeMethodName($classDef, $methodDef);
         $cppCode .= $this->genWrapperFunctionArgs(
@@ -7030,6 +7103,9 @@ CODE;
                 ? Type::ARRAY
                 : ($this->getNativeObjectArgumentType($argInfo) ?? $argInfo->type);
             $this->addArgument($argInfo->name, $argumentType);
+            if ($argInfo->callbackSignature !== null) {
+                $this->context->callbackSignatures[$argInfo->name] = $argInfo->callbackSignature;
+            }
             if ($argInfo->typedArray !== null) {
                 $this->context->registerTypedArrayContract($argInfo->name, $argInfo->typedArray);
             }
@@ -7061,6 +7137,8 @@ CODE;
                 $this->resetFunction();
             }
         }
+
+        $this->prepareLocalStringConstants($v->stmts ?? []);
 
         // Build SSA/e-SSA analysis for this function
         if ($v->stmts) {
@@ -7105,7 +7183,19 @@ CODE;
         }
 
         if ($v->stmts && !$this->class && $this->methodDef === null) {
-            $this->context->setLocalClosureCandidates((new LocalClosureAnalyzer())->analyze($v->stmts));
+            $excludedNames = [];
+            foreach ($v->params as $param) {
+                if ($param->var instanceof Expr\Variable && is_string($param->var->name)) {
+                    $excludedNames[] = $param->var->name;
+                }
+            }
+            $candidates = (new LocalClosureAnalyzer($this->useFunctions))->analyze($v->stmts, $excludedNames);
+            foreach ($candidates as $candidateName => $_candidate) {
+                if ($this->hasVar($this->escapeVarName($candidateName))) {
+                    unset($candidates[$candidateName]);
+                }
+            }
+            $this->context->setLocalClosureCandidates($candidates);
         }
 
         $stmts = '';
@@ -7696,6 +7786,9 @@ CODE;
         string $childClass,
         string $parentClass,
     ): bool {
+        if ($parentFuncDef->containerReturn !== null || $childFuncDef->containerReturn !== null) {
+            return $parentFuncDef->containerReturn === $childFuncDef->containerReturn;
+        }
         if ($parentFuncDef->returnTypeUndeclared) {
             return true;
         }
@@ -7864,6 +7957,9 @@ CODE;
 
     private function isParameterTypeOverrideCompatible(ArgInfo $childArg, ArgInfo $parentArg): bool
     {
+        if ($childArg->callbackSignature !== $parentArg->callbackSignature) {
+            return false;
+        }
         if ($childArg->typedArray !== null || $parentArg->typedArray !== null) {
             return $childArg->typedArray !== null && $childArg->typedArray === $parentArg->typedArray;
         }
@@ -8506,6 +8602,7 @@ CODE;
                     if ($childProp->type !== $parentProp->type
                         || $childProp->class !== $parentProp->class
                         || $childProp->nativeStorageType !== $parentProp->nativeStorageType
+                        || ($classDef->nativeObject && $childProp->stdContainer !== $parentProp->stdContainer)
                     ) {
                         $this->fatalError($classStmt,
                             "Declaration of `{$className}::\${$name}` must be compatible " .

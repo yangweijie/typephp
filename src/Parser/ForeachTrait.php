@@ -54,58 +54,52 @@ trait ForeachTrait
         return $this->parseStmts($node->stmts);
     }
 
-    protected function parseForeachKeyAssignment(Foreach_ $node, string $keyExpr, string $defaultType = Type::VAR): string
+    /** @return array{?string, string} Key slot and any conversion that must precede reading the value. */
+    private function parseForeachKeyBinding(Foreach_ $node, string $iterator): array
     {
-        if (!$node->keyVar) {
-            return '';
+        if ($node->keyVar === null) {
+            return [null, ''];
         }
 
-        $keyVar = $this->parseIdentifier($node->keyVar);
-        if ($this->isVarExpr($node->keyVar) && $this->hasVar($keyVar)
-            && $this->getRawVarType($keyVar) !== $defaultType
-        ) {
-            $key = $this->genTmpVarName();
-            $this->addLocalVar($key, $defaultType);
-            return $this->getIndent() . $key . ' = ' . $keyExpr . ';' . PHP_EOL
-                . $this->getIndent() . $this->parseDestructuringWrite(
-                    $node->keyVar,
-                    new Expr\Variable($key, $node->keyVar->getAttributes()),
-                ) . ';' . PHP_EOL;
+        $key = $this->parseIdentifier($node->keyVar);
+        if ($this->isVarExpr($node->keyVar) && $this->hasVar($key) && $this->getRawVarType($key) !== Type::VAR) {
+            $tmp = $this->addTmpVar(Type::VAR);
+            $write = $this->parseDestructuringWrite(
+                $node->keyVar,
+                new Expr\Variable($tmp, $node->keyVar->getAttributes()),
+            );
+            return [$tmp, $this->getIndent() . $write . ';' . PHP_EOL];
         }
-        $this->checkVar($node, $keyVar, $defaultType);
-        return $this->getIndent() . $keyVar . ' = ' . $keyExpr . ';' . PHP_EOL;
+        $this->checkVar($node, $key);
+        if (!$this->isVarExpr($node->keyVar)) {
+            return [null, $this->getIndent() . "{$key} = {$iterator}.key();" . PHP_EOL];
+        }
+        return [$key, ''];
     }
 
-    protected function parseForeachValueAssignment(Foreach_ $node, string $valueExpr, ?string $valueRefExpr = null): string
+    /** @return array{?string, string} Variant slot to fill, followed by the remaining target write. */
+    private function parseForeachValueBinding(Foreach_ $node, string $iterator): array
     {
-        if ($node->byRef && $valueRefExpr === null) {
-            $this->fatalError($node, 'Cannot use & with foreach');
-        }
-
+        $valueExpr = $iterator . '.value()';
         if ($node->valueVar instanceof Expr\List_) {
             if ($node->byRef) {
                 $this->fatalError($node, 'Foreach by reference cannot use list destructuring');
             }
-            $listTmpVar = $this->genTmpVarName();
-            $this->addLocalVar($listTmpVar, Type::VAR);
-            return $this->getIndent() . $listTmpVar . ' = ' . $valueExpr . ';' . PHP_EOL
-                . $this->parseForeachItemAsList($listTmpVar, $node->valueVar->items);
+            $slot = $this->addTmpVar(Type::VAR);
+            return [$slot, $this->parseForeachItemAsList($slot, $node->valueVar->items)];
         }
 
-        if ($node->byRef and !$this->isVarExpr($node->valueVar)) {
+        if ($node->byRef && !$this->isVarExpr($node->valueVar)) {
             $this->fatalError($node, 'Foreach by reference only supports variable as value');
         }
 
         if ($this->isArrayDimFetch($node->valueVar)) {
-            if ($node->byRef) {
-                $this->fatalError($node, 'Foreach by reference only supports variable as value');
-            }
             $array = $this->parseIdentifier($node->valueVar->var);
             if (!$this->hasVar($array) or $node->valueVar->dim === null) {
                 $this->unsupportedSyntax($node->valueVar);
             }
             $dim = $this->parseIdentifier($node->valueVar->dim);
-            return $this->getIndent() . "{$array}.offsetSet({$dim}, {$valueExpr});";
+            return [null, $this->getIndent() . "{$array}.offsetSet({$dim}, {$valueExpr});" . PHP_EOL];
         }
 
         $valueVar = $this->isPropertyFetch($node->valueVar)
@@ -117,100 +111,83 @@ trait ForeachTrait
             } elseif ($this->getVarType($valueVar) !== Type::REF && $this->getVarType($valueVar) !== Type::VAR) {
                 $this->fatalError($node, 'Cannot bind foreach reference to native variable of type ' . $this->getVarType($valueVar));
             }
-            return $this->getIndent() . $valueRefExpr . '(' . $valueVar . ');' . PHP_EOL;
+            return [null, $this->getIndent() . "{$iterator}.assignValueRef({$valueVar});" . PHP_EOL];
         }
 
-        if ($this->isVarExpr($node->valueVar)) {
-            if ($this->hasVar($valueVar)
-                && !in_array($this->getRawVarType($valueVar), [Type::VAR, Type::REF], true)
-            ) {
-                // A reused typed local keeps its storage, just like an ordinary
-                // assignment from mixed. Delegate the write to the AST-based
-                // assignment path for conversions and declared-type checks.
-                $value = $this->genTmpVarName();
-                $this->addLocalVar($value, Type::VAR);
-                return $this->getIndent() . $value . ' = ' . $valueExpr . ';' . PHP_EOL
-                    . $this->getIndent() . $this->parseDestructuringWrite(
-                        $node->valueVar,
-                        new Expr\Variable($value, $node->valueVar->getAttributes()),
-                    ) . ';' . PHP_EOL;
-            }
-            if (!$this->hasVar($valueVar) || $this->getVarType($valueVar) !== Type::REF) {
-                $this->checkVar($node, $valueVar);
-            }
+        if (!$this->isVarExpr($node->valueVar)
+            || ($this->hasVar($valueVar) && $this->getVarType($valueVar) === Type::REF)
+        ) {
+            return [null, $this->getIndent() . "{$valueVar} = {$valueExpr};" . PHP_EOL];
         }
-        return $this->getIndent() . $valueVar . ' = ' . $valueExpr . ';' . PHP_EOL;
+        if (!$this->hasVar($valueVar) || $this->getRawVarType($valueVar) === Type::VAR) {
+            $this->checkVar($node, $valueVar);
+            return [$valueVar, ''];
+        }
+
+        // Fill the existing mixed temporary directly. The AST assignment still
+        // owns all conversions and declared-type checks for the reused local.
+        $slot = $this->addTmpVar(Type::VAR);
+        $write = $this->parseDestructuringWrite(
+            $node->valueVar,
+            new Expr\Variable($slot, $node->valueVar->getAttributes()),
+        );
+        return [$slot, $this->getIndent() . $write . ';' . PHP_EOL];
     }
 
-    /**
-     * Return a foreach target that can be filled directly by ForeachIterator.
-     *
-     * The combined iterator API deliberately accepts only ordinary Variant
-     * variables. References, native scalar locals, properties, array offsets,
-     * and destructuring retain the general assignment path below.
-     */
-    protected function parseDirectForeachTarget(Foreach_ $node, Expr $target): ?string
+    /** @return array{string, string} Loop condition and assignments at the start of each iteration. */
+    private function parseForeachStep(Foreach_ $node, string $iterator, bool $direct): array
     {
-        if (!$this->isVarExpr($target)) {
-            return null;
+        [$key, $keyWrite] = $this->parseForeachKeyBinding($node, $iterator);
+        [$value, $valueWrite] = $this->parseForeachValueBinding($node, $iterator);
+
+        // A key conversion can run user code or throw. Never fetch the value
+        // ahead of such a write.
+        if ($direct && $keyWrite === '' && $value !== null) {
+            $next = $key === null
+                ? "{$iterator}.nextPackedValue({$value})"
+                : "{$iterator}.nextKeyValue({$key}, {$value})";
+            return [$next, $valueWrite];
         }
 
-        $name = $this->parseIdentifier($target);
-        if ($this->hasVar($name) && $this->getVarType($name) !== Type::VAR) {
-            return null;
+        if ($direct && $key !== null && $value !== null) {
+            $read = $this->getIndent() . "{$iterator}.assignCurrentValue({$value});" . PHP_EOL;
+            return ["{$iterator}.nextKey({$key})", $keyWrite . $read . $valueWrite];
         }
-        $this->checkVar($node, $name);
-        return $name;
+
+        $assignments = $keyWrite;
+        if ($key !== null) {
+            $assignments = $this->getIndent() . "{$key} = {$iterator}.key();" . PHP_EOL . $assignments;
+        }
+        if ($value !== null) {
+            $assignments .= $this->getIndent() . "{$value} = {$iterator}.value();" . PHP_EOL;
+        }
+        return ["{$iterator}.next()", $assignments . $valueWrite];
     }
 
     protected function parseForeachIterable(
         Foreach_ $node,
-        string $iterableVar,
-        bool $allowDirectArrayTargets = false,
+        string $iterable,
+        ?string $sourceType = null,
     ): string {
         $iterator = $this->genTmpVarName();
         $byRef = $node->byRef ? 'true' : 'false';
         $scope = $this->class ? $this->getLocalClassEntryPtr($this->getFullClassName()) : 'nullptr';
-        $directValue = null;
-        $directKey = null;
-        if ($allowDirectArrayTargets && !$node->byRef) {
-            $directValue = $this->parseDirectForeachTarget($node, $node->valueVar);
-            if ($directValue !== null && $node->keyVar !== null) {
-                $directKey = $this->parseDirectForeachTarget($node, $node->keyVar);
-                if ($directKey === null) {
-                    $directValue = null;
-                }
-            }
-        }
-
-        if ($directValue !== null) {
-            $next = $directKey === null
-                ? "{$iterator}.nextValue({$directValue})"
-                : "{$iterator}.nextKeyValue({$directKey}, {$directValue})";
-        } else {
-            $next = "{$iterator}.next()";
-        }
-        $arraySnapshot = $allowDirectArrayTargets && !$node->byRef;
+        $snapshotType = $node->byRef ? null : $sourceType;
+        $declaration = match ($snapshotType) {
+            Type::ARRAY => "php::ArraySnapshotIterator {$iterator}{{$iterable}, {$scope}};",
+            Type::VAR => "auto {$iterator} = php::ForeachIterator::byValue({$iterable}, {$scope});",
+            default => "php::ForeachIterator {$iterator}{{$iterable}, {$byRef}, {$scope}};",
+        };
+        $direct = $snapshotType === Type::ARRAY || $snapshotType === Type::VAR;
         $code = '{' . PHP_EOL;
-        $code .= $this->withIndentedBlock(function () use ($node, $iterator, $iterableVar, $byRef, $scope, $next, $directValue, $arraySnapshot): string {
-            $declaration = $arraySnapshot
-                ? "php::ArraySnapshotIterator {$iterator}{{$iterableVar}, {$scope}};"
-                : "php::ForeachIterator {$iterator}{{$iterableVar}, {$byRef}, {$scope}};";
-            $code = $this->getIndent() . $declaration . PHP_EOL;
-            $code .= $this->getIndent() . "while ({$next}) {" . PHP_EOL;
-            [$assignments, $body] = $this->withIndentedBlock(function () use ($node, $iterator, $directValue): array {
-                $assignments = '';
-                if ($directValue === null) {
-                    $assignments .= $this->parseForeachKeyAssignment($node, $iterator . '.key()');
-                    $assignments .= $this->parseForeachValueAssignment(
-                        $node,
-                        $iterator . '.value()',
-                        $iterator . '.assignValueRef',
-                    );
-                }
-                return [$assignments, $this->parseForeachBody($node)];
+        $code .= $this->withIndentedBlock(function () use ($node, $iterator, $declaration, $direct): string {
+            [$next, $assignments, $body] = $this->withIndentedBlock(function () use ($node, $iterator, $direct): array {
+                [$next, $assignments] = $this->parseForeachStep($node, $iterator, $direct);
+                return [$next, $assignments, $this->parseForeachBody($node)];
             });
 
+            $code = $this->getIndent() . $declaration . PHP_EOL;
+            $code .= $this->getIndent() . "while ({$next}) {" . PHP_EOL;
             $code .= $assignments;
             $code .= $this->parseBeforeStmtLines();
             $code .= $body;
@@ -245,6 +222,9 @@ trait ForeachTrait
 
     protected function parseForeach(Foreach_ $node): string
     {
+        if (($container = $this->stdContainerOperand($node->expr)) !== null) {
+            return $this->parseForeachStdContainer($node, $container);
+        }
         if (($typedArray = $this->getTypedArrayDefinition($node->expr)) !== null) {
             return $this->parseTypedArrayForeach($node, $typedArray);
         }
@@ -282,11 +262,15 @@ trait ForeachTrait
                     || $type === Type::OBJECT
                     || ($node->byRef && ($type === Type::VAR || $type === Type::REF))
                 ) {
-                    return $this->parseForeachIterable($node, $name, $type === Type::ARRAY);
-                } elseif ($this->isStdContainerType($type)) {
-                    return $this->parseForeachStdContainer($node);
+                    return $this->parseForeachIterable($node, $name, $type);
                 }
             }
+        }
+
+        // The cursor takes its own snapshot before the first target write.
+        // Field probes evaluate magic accessors once and own their result.
+        if (!$node->byRef && ($source = $this->mixedReadValue($node->expr)) !== null) {
+            return $this->parseBeforeStmtLines() . $this->parseForeachIterable($node, $source, Type::VAR);
         }
 
         $code = '';
@@ -302,7 +286,7 @@ trait ForeachTrait
             ? $this->addArrayValueTmpVar() : $this->addTmpVar($iterableType);
 
         $code .= $iterableVar . ' = ' . $expr . ';' . PHP_EOL;
-        $code .= $this->parseForeachIterable($node, $iterableVar, $iterableType === Type::ARRAY);
+        $code .= $this->parseForeachIterable($node, $iterableVar, $iterableType === Type::ARRAY ? Type::ARRAY : null);
 
         return $code;
     }

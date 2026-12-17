@@ -761,6 +761,67 @@ YAML);
         );
     }
 
+    public static function asyncExtensionDependencies(): array
+    {
+        return [
+            'automatic' => ['async strlen("abc");', '', ['swoole']],
+            'channel only' => ['std::chan(1);', '', ['swoole']],
+            'latch only' => ['std::latch(0);', '', ['swoole']],
+            'socket only' => ['std::socket(AF_INET, SOCK_STREAM);', '', ['swoole']],
+            'router only' => ['std::router(":9501");', '', ['swoole']],
+            'await only' => ['await $value;', 'ext-deps: [curl]', ['curl', 'swoole']],
+            'already declared' => ['async strlen("abc");', 'ext-deps: [SWOOLE, curl]', ['SWOOLE', 'curl']],
+        ];
+    }
+
+    #[DataProvider('asyncExtensionDependencies')]
+    public function testAsyncModuleDependencies(string $statement, string $config, array $expected): void
+    {
+        global $translator;
+        $translator = $this->compiler;
+        $this->compiler->setBuildMode(CompilerBase::BUILD_MODE_BIN);
+        $projectFile = $this->createProjectFile("sources:\n  - main.php\n{$config}\n");
+        file_put_contents(dirname($projectFile) . '/main.php',
+            '<?php function runTask(mixed $value): void { ' . $statement . ' } function main(): void {}');
+        $files = $this->invokeMethod('parseProjectYaml', $projectFile);
+        $this->compiler->addFiles($files);
+        $files = $this->invokeMethod('preprocessProjectFiles', $files, 'async-dependencies');
+        foreach ($files as $file) {
+            $this->compiler->convertFile($file);
+        }
+
+        self::assertSame($expected, $this->compiler->getExtensionDependencies());
+        $extension = file_get_contents($this->compiler->genExtension());
+        preg_match_all('/ZEND_MOD_REQUIRED\("([^"]+)"\)/', $extension, $matches);
+        self::assertSame($expected, $matches[1]);
+        $extensions = array_map('strtolower', $this->invokeMethod('resolvePhpBuilderExtensions'));
+        self::assertSame(1, array_count_values($extensions)['swoole'] ?? 0);
+    }
+
+    public static function nonExecutableAsyncTargets(): array
+    {
+        return [
+            'ext' => [CompilerBase::BUILD_MODE_EXT, 'async strlen("test");'],
+            'lib' => [CompilerBase::BUILD_MODE_LIB, 'await $p;'],
+            'channel' => [CompilerBase::BUILD_MODE_EXT, 'std::chan(1);'],
+            'latch' => [CompilerBase::BUILD_MODE_LIB, 'std::latch(1);'],
+            'socket' => [CompilerBase::BUILD_MODE_EXT, 'std::socket(AF_INET, SOCK_STREAM);'],
+            'router' => [CompilerBase::BUILD_MODE_EXT, 'std::router(":9501");'],
+        ];
+    }
+
+    #[DataProvider('nonExecutableAsyncTargets')]
+    public function testAsyncRejectsNonExecutableTargets(string $mode, string $body): void
+    {
+        $this->compiler->setBuildMode($mode);
+        $file = $this->testDir . '/worker.php';
+        file_put_contents($file, '<?php function worker(mixed $p): void { ' . $body . ' }');
+        $this->compiler->addFiles([$file]);
+        $this->expectException(TestError::class);
+        $this->expectExceptionMessage('Async operations require bin mode');
+        $this->compiler->prepareFile($file);
+    }
+
     public function testExtensionMetadataIsWrittenToModuleEntryAndPhpInfo(): void
     {
         global $translator;
@@ -2099,6 +2160,32 @@ YAML);
             $this->assertStringNotContainsString('static THREAD_LOCAL zend_function *php_func_map[', $code, $mode);
             $this->assertStringNotContainsString('static THREAD_LOCAL zend_class_entry *php_class_map[', $code, $mode);
             $this->assertStringNotContainsString('php_property_map', $code, $mode);
+        }
+    }
+
+    public function testNativeStaticContainerRequestLifecycle(): void
+    {
+        global $translator;
+        $file = TYPEPHP_ROOT_PATH . '/phpunit/code/compiler_api/native_static_container.php';
+        foreach ([CompilerBase::BUILD_MODE_BIN, CompilerBase::BUILD_MODE_LIB, CompilerBase::BUILD_MODE_EXT] as $mode) {
+            $compiler = CompilerTest::create(TYPEPHP_ROOT_PATH);
+            $translator = $compiler;
+            $compiler->setBuildMode($mode);
+            $compiler->addFiles([$file]);
+            $compiler->prepareFile($file);
+            $compiler->convertFile($file);
+            $module = file_get_contents($compiler->genExtension());
+            $code = file_get_contents($compiler->getCppFile($file));
+            $this->assertSame(1, substr_count($module, 'static THREAD_LOCAL php::NativeStaticContainer<'), $mode);
+            $this->assertMatchesRegularExpression('/php::request_init\(\);.*?\.requestInit\(\);\s*module_init\(\);/s', $module, $mode);
+            $this->assertMatchesRegularExpression(
+                '/php::request_shutdown\(\);\s*\w+\.requestShutdown\(\);\s*module_clean\(\);/',
+                $module,
+                $mode,
+            );
+            $this->assertStringContainsString('get_native_static_', $code, $mode);
+            $this->assertStringNotContainsString('typephp_get_static_property_slot', $code, $mode);
+            $this->assertStringNotContainsString('StdContainerBox', $code, $mode);
         }
     }
 

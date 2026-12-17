@@ -139,10 +139,11 @@ trait UnaryExpressionTrait
         $this->assertExprCanBeUsedAsValue($node->expr, 'cast operand');
         if ($this->usesNativeScalarStorage(Type::INT)
             && $node->expr instanceof Expr\BinaryOp\Coalesce
+            && $this->context->getMaterializedExpression($node->expr) === null
             && ($this->isVarExpr($node->expr->right) || $node->expr->right instanceof Node\Scalar\Int_)) {
             $fallback = $this->parseIdentifier($node->expr->right);
             if ($this->getDirectArrayOperandType($node->expr->right, $fallback) === Type::INT
-                && ($operands = $this->getDirectArrayPresenceOperands($node->expr->left)) !== null) {
+                && ($operands = $this->getDirectArrayDimOperands($node->expr->left)) !== null) {
                 [$array, $key, $exactStringKey] = $operands;
                 if ($exactStringKey) {
                     $key = '(' . $key . ').str()';
@@ -151,6 +152,23 @@ trait UnaryExpressionTrait
                 return $array . '.' . ($exactStringKey ? 'getIntegerStringKey' : 'getInteger')
                     . '(' . $key . ', ' . $fallback . ')';
             }
+            if ($node->expr->right instanceof Node\Scalar\Int_ && $this->detectTypeOfExpr($node->expr->right) === Type::INT
+                && $this->getCoalesceResultType($node->expr) === Type::VAR) {
+                $args = $this->getArrayProbeArguments($node->expr->left);
+                $helper = 'typephp_int_dim_or';
+                if ($args === null) {
+                    $args = $this->propertyProbeArguments($node->expr->left);
+                    $helper = 'typephp_int_property_or';
+                }
+                if ($args !== null) {
+                    $node->setAttribute(self::ATTR_LOWERED_TYPE, Type::INT);
+                    return $helper . '(' . $fallback . ', ' . $args . ')';
+                }
+            }
+        }
+        if ($this->usesNativeScalarStorage(Type::INT) && ($args = $this->propertyProbeArguments($node->expr)) !== null) {
+            $node->setAttribute(self::ATTR_LOWERED_TYPE, Type::INT);
+            return 'typephp_property_int(' . $args . ')';
         }
         $native = $this->parseNativeObjectExplicitConversion($node->expr, 'toInt');
         if ($native !== null) {

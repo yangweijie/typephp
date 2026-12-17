@@ -13,6 +13,7 @@ use PhpParser\Node\ArrayItem;
 use PhpParser\Node\Expr;
 use PhpParser\Node\Expr\Variable;
 use PhpParser\NodeAbstract;
+use TypePhp\Backend\Msvc;
 use TypePhp\Resolver\PropertyWriteTarget;
 use TypePhp\Type;
 
@@ -27,7 +28,7 @@ trait AssignOpTrait
             $this->assertNotNativeObjectArrayKey($left->dim);
         }
         if ($this->isPropertyFetch($left)) {
-            return $this->parseAssignPropertyArrayDim($left, $right);
+            return $this->parseAssignPropertyArrayDim($left, $right, $resultUnused);
         }
         if ($this->isVarExpr($left->var) && $left->var->name === 'GLOBALS') {
             $target = $this->parseGlobalsArrayDimFetch($left);
@@ -60,19 +61,45 @@ trait AssignOpTrait
         // runtime array check because either representation is possible.
         $arrayType = $this->getVarType($array);
 
+        if ($resultUnused && $left instanceof Expr\ArrayDimFetch && $right instanceof Expr
+            && ($store = $this->parseDirectLocalArrayStore($left, $right, $array)) !== null
+        ) {
+            return $store;
+        }
+
         if ($arrayType !== Type::ARRAY) {
             return $this->parseArrayDimAssignment($left, $right);
         }
         // A computed key executes before the RHS and must own its value
         // across casts/callbacks. Reuse the sequenced value-capture path.
         if ($left->dim !== null && $this->shouldMaterializeOrderedOperand($left->dim)) {
-            return $this->parseArrayDimAssignment($left, $right);
+            $consume = $resultUnused && !$this->isWasiTarget()
+                && $this->getDirectArrayOperandType($left->var, $array) === Type::ARRAY
+                && $this->getTypedArrayAccessDefinition($left) === null;
+            return $this->parseArrayDimAssignment($left, $right, null, $consume);
+        }
+        if ($resultUnused && $left->dim === null && $right instanceof Expr\BinaryOp\Coalesce
+            && $right->right instanceof Node\Scalar\String_ && $this->getCoalesceResultType($right) === Type::VAR
+            && $this->context->getMaterializedExpression($right) === null
+            && ($args = $this->propertyProbeArguments($right->left) ?? $this->dimensionReadArguments($right->left)) !== null) {
+            return $array . '.appendValue(typephp_field_or(' . $this->parseExpr($right->right) . ', ' . $args . '))';
         }
         $value = $this->parseExprAsValue($right);
 
         if ($left->dim === null) {
+            if ($resultUnused && !$this->isWasiTarget()
+                && $this->getDirectArrayOperandType($left->var, $array) === Type::ARRAY
+                && $this->getTypedArrayAccessDefinition($left) === null
+                && ($right->getAttribute('aotLiteralArrayCache', false)
+                    || ($right->getAttribute(self::ATTR_OWNED_RESULT, false)
+                        && $right->getAttribute(self::ATTR_LOWERED_TYPE) === Type::ARRAY))) {
+                return 'typephp_append_owned_array(' . $array . ', ' . $value . ')';
+            }
             if ($resultUnused
-                && $this->canEmitDirectArrayWriteOperand($right)
+                && ($this->canEmitDirectArrayWriteOperand($right) || $right instanceof Expr\Array_
+                    || $right instanceof Expr\BinaryOp\Concat || $right instanceof Node\Scalar\InterpolatedString
+                    || $right->getAttribute(self::ATTR_OWNED_RESULT, false)
+                    || ($right instanceof Expr\FuncCall && $right->getAttribute(self::ATTR_LOWERED_TYPE) === Type::STR))
             ) {
                 return $array . '.appendValue(' . $value . ')';
             }
@@ -98,6 +125,76 @@ trait AssignOpTrait
         return '((' . $tmp . ' = ' . $value . ', ' . "{$array}.item({$dim}, true) = {$tmp}" . '), ' . $tmp . ')';
     }
 
+    /**
+     * Only simple statement writes may consume the captured value. Computed
+     * keys and reentrant operands stay on the sequenced assignment path.
+     */
+    private function parseDirectLocalArrayStore(Expr\ArrayDimFetch $target, Expr $right, string $array): ?string
+    {
+        $dim = $target->dim;
+        if ($dim === null || $this->isWasiTarget() || !$this->isVarExpr($target->var)
+            || !$this->hasLocalVar($array) || $this->hasStaticVar($array) || $this->hasScopeGlobalVar($array)
+            || !in_array($this->getRawVarType($array), [Type::ARRAY, Type::VAR], true)
+            || $this->isNativeObjectVar($array) || $this->isStdContainer($array)
+            || $this->getTypedArrayAccessDefinition($target) !== null
+        ) {
+            return null;
+        }
+
+        $literal = $this->isExactStringKey($dim);
+        if (!$literal && !$this->isVarExpr($dim)) {
+            return null;
+        }
+        $key = $this->parseIdentifier($dim);
+        if (!$literal && (!$this->hasLocalVar($key) || $this->hasStaticVar($key) || $this->hasScopeGlobalVar($key)
+            || !in_array($this->getRawVarType($key), [Type::STR, Type::VAR], true))
+        ) {
+            return null;
+        }
+        if (!$this->canEmitDirectArrayWriteOperand($right)
+            && ($literal || $this->getRawVarType($array) !== Type::ARRAY
+                || (!$this->isNativeCounterUpdate($right) && !$this->isDimArithmetic($right)))) {
+            return null;
+        }
+
+        $this->assertExprCanBeUsedAsValue($right, 'array value');
+        $value = $this->parseExprAsValue($right);
+        if (!$literal && $this->getRawVarType($array) === Type::ARRAY && $this->getRawVarType($key) === Type::STR
+            && $this->getDirectArrayOperandType($right, $value) === Type::INT
+        ) {
+            return $array . '.assignInteger(' . $key . ', ' . $value . ')';
+        }
+        if ($literal) {
+            $key = '(' . $key . ').str()';
+            if ($right instanceof Node\Scalar\String_) {
+                $value = '(' . $value . ').str()';
+            }
+        }
+        if ($this->getCompilerBackend() instanceof Msvc) {
+            return $this->emitMsvcArrayStore($array, $key, $value, $literal);
+        }
+        if ($literal) {
+            return 'typephp_assign_string_dim(' . $array . ', {{php::copyValue(' . $key
+                . ')}, {php::copyValue(' . $value . ')}})';
+        }
+        // The helper snapshots a CV key only after the RHS has been captured.
+        return 'typephp_assign_dim(' . $array . ', {php::copyValue(' . $value . ')}, ' . $key . ')';
+    }
+
+    private function emitMsvcArrayStore(string $array, string $key, string $value, bool $literal): string
+    {
+        // MSVC attempts to copy the non-copyable aggregates passed by value to
+        // typephp_assign_* (C2280). Construct them locally and pass references
+        // to the same PHPX store, reading a variable key only after the RHS.
+        $offset = $this->genTmpVarName();
+        $rhs = $this->genTmpVarName();
+        $captureKey = 'php::detail::ValueCapture ' . $offset . '{php::copyValue(' . $key . ')}; ';
+        $captureValue = 'php::detail::ValueCapture ' . $rhs . '{php::copyValue(' . $value . ')}; ';
+        return '[&]() { ' . ($literal ? $captureKey . $captureValue : $captureValue . $captureKey)
+            . 'php::detail::assignDim<' . $this->escapeBool($literal) . '>(' . $array . ', '
+            . $offset . '.get(), ' . $rhs . '.value); }()';
+    }
+
     protected function parseAssignPropertyFetch(
         NodeAbstract $left,
         NodeAbstract $right,
@@ -118,7 +215,7 @@ trait AssignOpTrait
         if ($resultUnused
             && $left instanceof Expr\PropertyFetch
             && !$this->shouldMaterializeOrderedOperand($left->name)
-            && $this->canEmitDirectArrayWriteOperand($right)
+            && ($this->canEmitDirectArrayWriteOperand($right) || $this->isNativeCounterUpdate($right))
             && $this->canEmitDynamicPropertyTarget($target)
         ) {
             return $this->emitDynamicPropertyFetchWrite($left, $rightExpr, $target);
@@ -205,8 +302,8 @@ trait AssignOpTrait
         if ($this->context->isLiteralArrayCandidate($v)
             && !$this->hasArgument($this->parseIdentifier($left))
             && ($shape = $this->getLiteralArrayShape($right)) !== null) {
-            $this->context->registerLiteralArrayShape($this->parseIdentifier($left), $shape);
             $local = $this->parseIdentifier($left);
+            $this->context->registerLiteralArrayShape($local, $shape, $right);
             if ($right->getAttribute('aotLiteralArrayCache', false)
                 && $this->context->isConstantLiteralCandidate($v)
                 && $this->getRawVarType($local) === Type::ARRAY
@@ -362,7 +459,7 @@ trait AssignOpTrait
         if ($writeTarget instanceof Expr\PropertyFetch) {
             $this->preparePropertyWriteTarget($writeTarget, false);
         }
-        return $this->parseAssignFinally($target, $value);
+        return $this->parseAssignFinally($target, $value, false, $target instanceof Expr\Variable);
     }
 
     protected function parseAssignFinally(
@@ -372,6 +469,19 @@ trait AssignOpTrait
         bool $resultUnused = false,
     ): string {
         $this->assertImmutableMutationTarget($left);
+        $async = $right->getAttribute('typephpAsync');
+        if ($async !== null) {
+            if (!$left instanceof Variable || !is_string($left->name)) {
+                $this->fatalError($left, 'async results require a simple var variable');
+            }
+            $destination = $this->parseWritableIdentifier($left);
+            if ($async === 'await') {
+                $this->requireVar($left, $destination);
+            }
+            if ($this->hasVar($destination) && $this->getRawVarType($destination) !== Type::VAR) {
+                $this->fatalError($left, $async . ' requires var storage for $' . $destination);
+            }
+        }
         $this->recordImmutableAlias($left, $right);
         $typedArrayAssignment = $this->parseTypedArrayAssignment($left, $right);
         if ($typedArrayAssignment !== null) {
@@ -422,11 +532,8 @@ trait AssignOpTrait
         }
         $rightClass = $this->detectClassOfExpr($right);
 
-        // A Native-element std container owns a PHPX Box but its raw pointer
-        // elements are traced only by the function-local container root frame.
-        // Copying the whole Box into any other value slot could outlive that
-        // frame, so reject the escape once at the assignment boundary. Element
-        // reads/writes do not pass the container variable itself as the RHS.
+        // Native container storage is owned by the declaring function. A
+        // borrowed reference must never escape its container root frame.
         if ($this->isVarExpr($right)) {
             $this->assertStdContainerDoesNotEscapeNativeObjects(
                 $right,
@@ -477,6 +584,10 @@ trait AssignOpTrait
                 }
                 $this->promoteGlobalOrStaticToNativeObject($globalSlot, $rightClass, $right);
                 $allowed = true;
+            } elseif ($left instanceof Expr\StaticPropertyFetch) {
+                $property = $this->nativeClassStaticProperty($left)?->propertyDef;
+                $allowed = $property !== null && $property->type === Type::OBJECT
+                    && $this->isNativeObjectClass($property->class);
             } elseif ($left instanceof Expr\PropertyFetch && $this->isIdExpr($left->name)) {
                 $receiverClass = $this->detectClassOfExpr($left->var);
                 if ($this->isNativeObjectClass($receiverClass)) {
@@ -533,6 +644,9 @@ trait AssignOpTrait
             $this->fatalError($left, 'Cannot write to read-only hooked property');
         }
 
+        if ($left instanceof Expr\StaticPropertyFetch && ($static = $this->nativeClassStaticProperty($left)) !== null) {
+            return $this->assignNativeClassProperty($propertyWriteTarget, $static->requestedClass, $right);
+        }
         if ($left instanceof Expr\PropertyFetch && $this->isIdExpr($left->name)) {
             $receiverClass = $this->detectClassOfExpr($left->var);
             if ($this->isNativeObjectClass($receiverClass)) {
@@ -546,36 +660,7 @@ trait AssignOpTrait
                     $this->applyNativePropertyAccessResult($left, $resolution);
                     $access = $this->getNativePropertyAccess($left);
                 }
-                $def = $access->getPropertyDef();
-
-                // Parse and materialize the receiver before the right-hand
-                // expression. PHP evaluates an object/property target before
-                // its assigned value, and C++ operand order must not decide it.
-                $leftExpr = $this->parsePropertyFetchUpdate($left);
-                if ($def->type === Type::OBJECT && $this->isNativeObjectClass($def->class)) {
-                    if ($this->isNull($right)) {
-                        if (!$def->nullable) {
-                            $this->fatalError($right, "Cannot assign null to native property `{$receiverClass}::\${$propertyName}`");
-                        }
-                        return $leftExpr . ' = nullptr';
-                    }
-                    $rightClass = $this->detectClassOfExpr($right);
-                    if ($rightClass === '' || !$this->isObjectClassStaticallyAssignableTo($rightClass, $def->class)) {
-                        $this->fatalError($right, "Cannot assign value to native property `{$receiverClass}::\${$propertyName}`");
-                    }
-                    return $leftExpr . ' = ' . $this->parseExprAsValue($right);
-                }
-
-                $this->assertCanAssignPropertyWrite($propertyWriteTarget, $right);
-                $rightExpr = $this->parseExprAsValue($right);
-                $rightExpr = $this->wrapPropertyWriteTypeCheck($propertyWriteTarget, $right, $rightExpr);
-                if ($def->type !== Type::VAR && !($def->type === Type::OBJECT && $def->nullable)) {
-                    $rightExpr = $this->convertExprFromType($def->type, $rightExpr);
-                }
-                return $this->promoteNativeObjectPropertyValue(
-                    $def,
-                    $leftExpr . ' = ' . $rightExpr,
-                );
+                return $this->assignNativeClassProperty($propertyWriteTarget, $receiverClass, $right);
             }
         }
 
@@ -587,6 +672,10 @@ trait AssignOpTrait
             $var = $this->parseWritableIdentifier($left);
             if ($var === 'this_') {
                 $this->fatalError($left, 'Cannot re-assign $this');
+            }
+            if ($right instanceof Expr\CallLike && ($return = $this->calledContainerReturn($right)) !== null
+                && isset($return['decl'])) {
+                return $this->bindReturnedContainer($var, $right, $return, $resultUnused);
             }
             $assigningNullToTypedObject = $this->hasVar($var)
                 && $this->getVarType($var) === Type::OBJECT
@@ -655,7 +744,8 @@ trait AssignOpTrait
                         if ($this->hasVar($var)) {
                             $this->fatalError($left, "Cannot re-assign `\${$var}` to {$methodName}()");
                         }
-                        if ($this->context->scopeLevel > 1) {
+                        if (!$resultUnused || $this->context->scopeLevel > 1 || $this->hasScopeGlobalVar($var)
+                            || $this->hasStaticVar($var) || isset($this->context->varTypeDegradations[$var])) {
                             $this->fatalError($left, "Must use {$methodName}() in the top-level scope of the function");
                         }
                         return $this->parseToStdAssign($var, $right);
@@ -683,20 +773,7 @@ trait AssignOpTrait
                             if ($this->context->scopeLevel > 1) {
                                 $this->fatalError($left, "Must create std::{$right->name->toString()} in the top-level scope of the function");
                             }
-                            if ($stdMethod === 'array') {
-                                $this->addLocalVar($var, Type::STD_ARRAY);
-                                return $this->parseStdArray($var, $right);
-                            }
-                            if ($stdMethod === 'vector') {
-                                $this->addLocalVar($var, Type::STD_VECTOR);
-                                return $this->parseStdVector($var, $right);
-                            }
-                            if ($stdMethod === 'map') {
-                                $this->addLocalVar($var, Type::STD_MAP);
-                                return $this->parseStdMap($var, $right);
-                            }
-                            $this->addLocalVar($var, Type::STD_ORDERED_MAP);
-                            return $this->parseStdOrderedMap($var, $right);
+                            return $this->parseGenericFactory($right, $var);
                         } else {
                             if (!$this->hasVar($var)) {
                                 $valueExpr = $this->parseStdCall($right);
@@ -777,12 +854,19 @@ trait AssignOpTrait
             $this->assertArrayDimVariableTypeIsSupported($left, $tmp);
             return $this->parseAssignArrayDim($left, $right, $resultUnused);
         } elseif ($this->isArrayDimFetch($left) and $this->isPropertyFetch($left->var)) {
-            return $this->parseAssignPropertyArrayDim($left, $right);
+            return $this->parseAssignPropertyArrayDim($left, $right, $resultUnused);
         } elseif ($this->isArrayDimFetch($left) and $this->isStaticPropertyFetch($left->var)) {
             $this->preparePropertyWriteTarget($left->var);
             return $this->parseAssignStaticPropertyArrayDim($left, $right);
         } elseif ($left instanceof Expr\ArrayDimFetch) {
-            return $this->parseArrayDimAssignment($left, $right);
+            $parent = $left->var;
+            $consume = $resultUnused && !$this->isWasiTarget() && $parent instanceof Expr\ArrayDimFetch
+                && $parent->dim !== null && $parent->var instanceof Variable && is_string($parent->var->name)
+                && !$this->isSuperGlobal($parent->var->name)
+                && $this->getDirectArrayOperandType($parent->var, $this->parseIdentifier($parent->var)) === Type::ARRAY
+                && $this->getTypedArrayAccessDefinition($parent) === null
+                && $this->getTypedArrayAccessDefinition($left) === null;
+            return $this->parseArrayDimAssignment($left, $right, null, $consume);
         }
 
         if ($propertyWriteTarget !== null) {
@@ -790,6 +874,15 @@ trait AssignOpTrait
         }
 
         $var = $this->parseWritableIdentifier($left);
+        if ($resultUnused && !$foldIntoDeclaration && $right instanceof Expr\ArrayDimFetch
+            && $finalVarType === Type::VAR && $this->isPlainMixedLocal($left, $var)
+            && ($args = $this->mixedDimensionReadArguments($right)) !== null) {
+            return 'typephp_read_dim_into(' . $var . ', ' . $args . ')';
+        }
+        if ($right instanceof Expr\BinaryOp\Concat) {
+            // An AST can be lowered repeatedly, or already be materialized.
+            $right->setAttribute(self::ATTR_CONCAT_STRING_PAIR, null);
+        }
         $rightExpr = $this->parseAssignRightExpr($right);
         if ($propertyWriteTarget !== null) {
             $rightExpr = $this->wrapPropertyWriteTypeCheck($propertyWriteTarget, $right, $rightExpr);
@@ -829,6 +922,13 @@ trait AssignOpTrait
             return $scalarWrite ?? $var . ' = ' . $this->convertNativePropertyWriteExpr($propertyDef->type, $effectiveRightType, $rightExpr);
         }
         $rawAssignedType = $this->getRawVarType($var);
+        if ($resultUnused && $rawAssignedType === Type::STR && $left instanceof Expr\Variable
+            && $right instanceof Expr\BinaryOp\Concat && !$this->isWasiTarget()
+            && $this->hasLocalVar($var) && !$this->hasScopeGlobalVar($var) && !$this->hasStaticVar($var)
+            && $this->context->localStrings?->constant($right) === null
+            && ($pair = $right->getAttribute(self::ATTR_CONCAT_STRING_PAIR)) !== null) {
+            return 'php::assignConcat(' . $var . ', ' . $pair[0] . ', ' . $pair[1] . ')';
+        }
         if (Type::isTypedRefType($rawAssignedType)
             && ($rightExprType === Type::VAR || $rightExprType === Type::REF)
         ) {
@@ -902,6 +1002,42 @@ trait AssignOpTrait
         }
         $call = $this->emitPropertyHookSetterCall($left, $setter, new Variable($tmp));
         return '((' . $tmp . ' = ' . $rightExpr . ', ' . $call . '), ' . $tmp . ')';
+    }
+
+    private function assignNativeClassProperty(PropertyWriteTarget $target, string $receiverClass, Expr $right): string
+    {
+        $left = $target->node;
+        $def = $this->getNativePropertyDef($left);
+        $propertyName = $def->name;
+        // Materialize an instance receiver before its RHS. A static slot has
+        // no receiver and is already resolved to its declaring class.
+        $leftExpr = $left instanceof Expr\StaticPropertyFetch
+            ? $this->parseStaticPropertyFetch($left)
+            : $this->parsePropertyFetchUpdate($left);
+        if ($def->type === Type::OBJECT && $this->isNativeObjectClass($def->class)) {
+            if ($this->isNull($right)) {
+                if (!$def->nullable) {
+                    $this->fatalError($right, "Cannot assign null to native property `{$receiverClass}::\${$propertyName}`");
+                }
+                return $leftExpr . ' = nullptr';
+            }
+            $rightClass = $this->detectClassOfExpr($right);
+            if ($rightClass === '' || !$this->isObjectClassStaticallyAssignableTo($rightClass, $def->class)) {
+                $this->fatalError($right, "Cannot assign value to native property `{$receiverClass}::\${$propertyName}`");
+            }
+            return $leftExpr . ' = ' . $this->parseExprAsValue($right);
+        }
+
+        $this->assertCanAssignPropertyWrite($target, $right);
+        $rightExpr = $this->parseExprAsValue($right);
+        $rightExpr = $this->wrapPropertyWriteTypeCheck($target, $right, $rightExpr);
+        if ($this->getNativeObjectPropertyType($def) !== Type::VAR && !($def->type === Type::OBJECT && $def->nullable)) {
+            $rightExpr = $this->convertExprFromType($def->type, $rightExpr);
+        }
+        return $this->promoteNativeObjectPropertyValue(
+            $def,
+            $leftExpr . ' = ' . $rightExpr,
+        );
     }
 
     protected function shouldUseDynamicNativePropertyWrite(Expr $left, string $rightType): bool
@@ -1142,6 +1278,10 @@ trait AssignOpTrait
                         ? $var . '.addAssign(php::Var(' . $expr . '))'
                         : $var . ' ' . $op . ' php::Var(' . $expr . ')';
                 }
+                if ($op === '+=' && $this->getNativeScalarOperandType($node->var, $var) === Type::INT) {
+                    $sum = $this->emitIntegerLeftAdd($var, $expr);
+                    return $var . ' = php::toInt(' . $this->captureDynamicOperand($sum) . ')';
+                }
                 $value = $this->emitDynamicBinaryOp($var, $expr, $this->removeAssignOp($op));
                 return $var . ' = ' . $this->convertExprFromType($type, $value);
             }
@@ -1178,6 +1318,10 @@ trait AssignOpTrait
                 if ($this->isVarExpr($node->var->var) && $node->var->var->name === 'GLOBALS') {
                     $slot = $this->parseGlobalsArrayDimFetch($node->var);
                     return $slot . ' ' . $op . ' ' . $this->parseExprAsValue($node->expr);
+                }
+                $counter = $this->parseArrayCounterUpdate($node, $op);
+                if ($counter !== null) {
+                    return $counter;
                 }
                 $array = $this->parseWritableIdentifier($node->var->var);
                 $dim = $this->parseIdentifier($node->var->dim);
@@ -1349,11 +1493,73 @@ trait AssignOpTrait
      */
     private function parseInPlaceStringConcatAssign(Expr\AssignOp\Concat $node, string $var): string
     {
+        $parts = $this->localAppendOperands($node->expr, $var);
+        if ($parts && ($args = $this->propertyProbeArguments($node->expr)) !== null) {
+            return '(typephp_append_property(' . $var . ', ' . $args . '), ' . $var . ')';
+        }
+        if ($parts && ($fields = $this->tryFieldConcat($node->expr, $parts, $var)) !== null) {
+            return $fields;
+        }
         $right = $node->expr instanceof Expr\BinaryOp\Concat
             ? $this->parseFlattenedConcat($node->expr)
             : $this->parseExprAsValue($node->expr);
 
-        return '(' . $var . '.append(' . $right . '), ' . $var . ')';
+        $append = $var . '.append(' . $right . ')';
+        if ($parts && ($borrowed = $this->borrowedAppendParts($parts, $var)) !== null) {
+            $append = 'if (!php::tryAppendParts(' . $var . ', {' . $borrowed . '})) { ' . $append . '; }';
+            return '([&]() { ' . $append . ' }(), ' . $var . ')';
+        }
+        return '(' . $append . ', ' . $var . ')';
+    }
+
+    private function localAppendOperands(Expr $rhs, string $target): array
+    {
+        if ($this->isWasiTarget() || $this->noLiteralStrings || !$this->hasLocalVar($target)
+            || $this->getRawVarType($target) !== Type::STR || $this->hasScopeGlobalVar($target)
+            || $this->hasStaticVar($target) || $this->context->getMaterializedExpression($rhs) !== null) {
+            return [];
+        }
+        if ($rhs instanceof Expr\BinaryOp\Concat) {
+            $parts = [];
+            $this->flattenConcatExpr($rhs, $parts);
+        } elseif ($rhs instanceof Node\Scalar\InterpolatedString) {
+            $parts = $rhs->parts;
+        } else {
+            $parts = [$rhs];
+        }
+        return count($parts) <= 32 ? $parts : [];
+    }
+
+    /** Only side-effect-free reads may be replayed when a mixed operand needs conversion. */
+    private function borrowedAppendParts(array $parts, string $target): ?string
+    {
+        $args = [];
+        foreach ($parts as $part) {
+            if ($this->context->getMaterializedExpression($part) !== null) {
+                return null;
+            }
+            if ($part instanceof Node\InterpolatedStringPart
+                || ($part instanceof Node\Scalar\String_ && !$part->hasAttribute('noLiteralString'))) {
+                $args[] = '&(' . $this->getLiteralString($part->value) . ')';
+                continue;
+            }
+            if (!$part instanceof Variable || !is_string($part->name) || $this->isSuperGlobal($part->name)) {
+                return null;
+            }
+            $name = $this->parseIdentifier($part);
+            if ($name === $target || !$this->hasLocalVar($name) || $this->hasScopeGlobalVar($name)
+                || $this->hasStaticVar($name) || $this->isNativeObjectVar($name) || $this->isStdContainer($name)) {
+                return null;
+            }
+            if ($this->getRawVarType($name) === Type::INT && $this->usesNativeScalarStorage(Type::INT)) {
+                $args[] = $name;
+            } elseif (in_array($this->getRawVarType($name), [Type::STR, Type::VAR], true)) {
+                $args[] = '&' . $name;
+            } else {
+                return null;
+            }
+        }
+        return implode(', ', $args);
     }
 
     protected function parseNativePropertyAssignOp(Expr\AssignOp $node, string $op): ?string
@@ -1617,6 +1823,46 @@ trait AssignOpTrait
         return 'php::' . $class . '::' . $method . '(' . $leftExpr . ', ' . $convertedRight . ')';
     }
 
+    /** A discarded result allows both prefix and postfix forms to update the same bucket. */
+    private function parseArrayCounterUpdate(
+        Expr\AssignOp|Expr\PreInc|Expr\PostInc|Expr\PreDec|Expr\PostDec $expr,
+        string $op,
+    ): ?string
+    {
+        $target = $expr->var;
+        if (!$target instanceof Expr\ArrayDimFetch || !$expr->getAttribute(self::ATTR_STATEMENT_EXPRESSION, false)
+            || $this->isWasiTarget() || $this->isStdContainerExpr($target)
+            || ($target->var instanceof Variable && $target->var->name === 'GLOBALS')
+        ) {
+            return null;
+        }
+        $operands = $this->getDirectArrayDimOperands($target, true);
+        if ($operands === null) {
+            return null;
+        }
+        [$array, $key] = $operands;
+        $step = '';
+        if ($expr instanceof Expr\AssignOp) {
+            if (!in_array($op, ['+=', '-='], true)
+                || !($expr->expr instanceof Variable || $expr->expr instanceof Node\Scalar\Int_)
+            ) {
+                return null;
+            }
+            $value = $this->parseIdentifier($expr->expr);
+            if ($this->getDirectArrayOperandType($expr->expr, $value) !== Type::INT) {
+                return null;
+            }
+            $step = ', ' . $value;
+        }
+        $operation = match ($op) {
+            '++' => 'Increment',
+            '--' => 'Decrement',
+            '+=' => 'Add',
+            '-=' => 'Subtract',
+        };
+        return 'typephp_update_dim<php::DimUpdate::' . $operation . '>(' . $array . ', ' . $key . $step . ')';
+    }
+
     private function canUpdateKnownArraySlotInPlace(Expr\AssignOp $node, string $op): bool
     {
         if (!$node->getAttribute(self::ATTR_STATEMENT_EXPRESSION, false)
@@ -1633,6 +1879,13 @@ trait AssignOpTrait
         return $this->hasVar($array)
             && $this->getVarType($array) === Type::ARRAY
             && in_array($op, ['+=', '-=', '*=', '/=', '%=', '<<=', '>>=', '&=', '|=', '^='], true);
+    }
+
+    private function isNativeCounterUpdate(NodeAbstract $expr): bool
+    {
+        return ($expr instanceof Expr\PostInc || $expr instanceof Expr\PostDec)
+            && $this->isVarExpr($expr->var)
+            && $this->getDirectArrayOperandType($expr->var, $this->parseIdentifier($expr->var)) === Type::INT;
     }
 
     private function canEmitDirectArrayWriteOperand(NodeAbstract $expr): bool
@@ -1724,13 +1977,30 @@ trait AssignOpTrait
         return '(' . $container . '.isArray() ? ' . $arrayWrite . ' : ' . $offsetSet . ')';
     }
 
+    /** @return array{string, list<string>, list<string>} */
+    private function captureArrayOperand(Expr $expr, bool $consume): array
+    {
+        if ($consume && ($args = $this->propertyProbeArguments($expr)) !== null) {
+            return ['typephp_copy_property(' . $args . ')', [], []];
+        }
+        if ($consume && ($copy = $this->copyDimensionValue($expr)) !== null) {
+            return [$copy, [], []];
+        }
+        [$value, $before, $after] = $this->parseExprWithCapturedStmts($expr);
+        return ['php::copyValue(' . $value . ')', $before, $after];
+    }
+
     /**
      * Keep receiver, key and RHS evaluation inside the expression. Objects
      * use distinct get/set operations; arrays keep their original writable
      * storage so copying a container cannot detach a write or break references.
      */
-    private function parseArrayDimAssignment(Expr\ArrayDimFetch $target, Expr $right, ?string $operator = null): string
-    {
+    private function parseArrayDimAssignment(
+        Expr\ArrayDimFetch $target,
+        Expr $right,
+        ?string $operator = null,
+        bool $consume = false,
+    ): string {
         if ($operator !== null && $target->dim === null) {
             $this->fatalError($target, 'Cannot use [] for reading');
         }
@@ -1738,33 +2008,34 @@ trait AssignOpTrait
             $this->assertNotNativeObjectArrayKey($target->dim);
         }
         $type = $this->detectTypeOfExpr($target->var);
-        [$container, $containerBefore, $containerAfter, $containerResolve] = $this->parseArrayDimWriteContainer($target->var);
+        [$container, $containerBefore, $containerAfter, $containerResolve] = $this->parseArrayDimWriteContainer($target->var, $consume);
         if ($target->dim === null) {
             $key = self::VALUE_NULL;
             $keyBefore = $keyAfter = [];
         } else {
-            [$key, $keyBefore, $keyAfter] = $this->parseExprWithCapturedStmts($target->dim);
+            [$key, $keyBefore, $keyAfter] = $this->captureArrayOperand($target->dim, $consume);
         }
-        [$value, $rightBefore, $rightAfter] = $this->parseExprWithCapturedStmts($right);
+        [$value, $rightBefore, $rightAfter] = $this->captureArrayOperand($right, $consume);
         $this->assertExprCanBeUsedAsValue($right, 'array value');
         $stableContainer = $this->genTmpVarName();
         $stableKey = $this->genTmpVarName();
         $stableValue = $this->genTmpVarName();
 
-        $code = '[&]() -> php::Var {' . PHP_EOL;
+        $code = ($consume ? '[&]() {' : '[&]() -> php::Var {') . PHP_EOL;
         $code .= $this->formatCapturedStmtLines($containerBefore);
+        $storage = $consume ? 'php::detail::ValueCapture ' : 'php::Var ';
         $keyCapture = $this->formatCapturedStmtLines($keyBefore)
-            . $this->getIndent() . 'php::Var ' . $stableKey . ' = php::copyValue(' . $key . ');' . PHP_EOL
+            . $this->getIndent() . $storage . $stableKey . '{' . $key . '};' . PHP_EOL
             . $this->formatCapturedStmtLines($keyAfter);
         $lateKey = $target->dim instanceof Variable && is_string($target->dim->name);
-        if (!$lateKey) {
+        if (!$lateKey && $target->dim !== null) {
             $code .= $keyCapture;
         }
         $code .= $this->formatCapturedStmtLines($rightBefore);
         // A prvalue item()/attrRef() can construct an indirect Variant directly
         // through C++ copy elision. Mutating the temporary must not write into
         // the RHS slot; callbacks resolving the LHS must not invalidate it either.
-        $code .= $this->getIndent() . 'php::Var ' . $stableValue . ' = php::copyValue(' . $value . ');' . PHP_EOL;
+        $code .= $this->getIndent() . $storage . $stableValue . '{' . $value . '};' . PHP_EOL;
         $code .= $this->formatCapturedStmtLines($rightAfter);
         // Computed keys/receivers already own their results. Borrow slots
         // afterwards: the RHS may unset them, rehash their parent or throw.
@@ -1776,6 +2047,18 @@ trait AssignOpTrait
             $code .= $keyCapture;
         }
 
+        if ($consume) {
+            // Keep computed-key and late variable captures at the same points
+            // as value-producing writes. The final store owns the RHS.
+            if ($target->dim === null) {
+                $store = 'typephp_append_dim(' . $stableContainer;
+            } else {
+                $helper = $this->isExactStringKey($target->dim) ? 'typephp_store_dim<true>' : 'typephp_store_dim';
+                $store = $helper . '(' . $stableContainer . ', ' . $stableKey . '.get()';
+            }
+            return $code . $this->getIndent() . $store . ', ' . $stableValue . '.value);' . PHP_EOL
+                . $this->formatCapturedStmtLines($containerAfter) . $this->getIndent() . '}()';
+        }
         if ($operator !== null) {
             // Like Zend ASSIGN_DIM_OP, evaluate the RHS before offsetGet(),
             // then perform the operation and call offsetSet() exactly once.
@@ -1809,7 +2092,7 @@ trait AssignOpTrait
      *
      * @return array{string, list<string>, list<string>, list<string>}
      */
-    private function parseArrayDimWriteContainer(Expr $receiver): array
+    private function parseArrayDimWriteContainer(Expr $receiver, bool $direct = false): array
     {
         if ($receiver instanceof Expr\ArrayDimFetch) {
             if ($this->isStdContainerExpr($receiver)
@@ -1856,7 +2139,7 @@ trait AssignOpTrait
                 return [$container . '.fetchAppendForWrite()', $before, $after, $resolve];
             }
             $this->assertNotNativeObjectArrayKey($receiver->dim);
-            [$key, $keyBefore, $keyAfter] = $this->parseExprWithCapturedStmts($receiver->dim);
+            [$key, $keyBefore, $keyAfter] = $this->captureArrayOperand($receiver->dim, $direct);
             $lateKey = $receiver->dim instanceof Variable && is_string($receiver->dim->name);
             foreach ($keyBefore as $line) {
                 if ($lateKey) {
@@ -1866,10 +2149,11 @@ trait AssignOpTrait
                 }
             }
             $stableKey = $this->genTmpVarName();
+            $capture = ($direct ? 'php::detail::ValueCapture ' : 'php::Var ') . $stableKey . '{' . $key . '};';
             if ($lateKey) {
-                $resolve[] = 'php::Var ' . $stableKey . ' = php::copyValue(' . $key . ');';
+                $resolve[] = $capture;
             } else {
-                $before[] = 'php::Var ' . $stableKey . ' = php::copyValue(' . $key . ');';
+                $before[] = $capture;
             }
             foreach ($keyAfter as $line) {
                 if ($lateKey) {
@@ -1878,7 +2162,9 @@ trait AssignOpTrait
                     $before[] = $line;
                 }
             }
-            return [$container . '.item(' . $stableKey . ', true)', $before, $after, $resolve];
+            $slot = $direct ? 'typephp_writable_dim(' . $container . ', ' . $stableKey . '.get())'
+                : $container . '.item(' . $stableKey . ', true)';
+            return [$slot, $before, $after, $resolve];
         }
         if ($receiver instanceof Expr\PropertyFetch) {
             // $this is held by the current call frame. Keep its original AST
@@ -2191,12 +2477,13 @@ trait AssignOpTrait
         return $left . ' = &' . $tmpVar;
     }
 
-    protected function parseAssignPropertyArrayDim(NodeAbstract $left, NodeAbstract $right): string
+    protected function parseAssignPropertyArrayDim(NodeAbstract $left, NodeAbstract $right, bool $resultUnused): string
     {
         $this->assertNativePropertyHookDirectWriteTarget($left);
         $propertyWriteTarget = $this->preparePropertyWriteTarget($left->var);
         if ($this->getNativePropertyDef($left->var)?->typedArray === null) {
-            return $this->parseArrayDimAssignment($left, $right);
+            $consume = $resultUnused && !$this->isWasiTarget() && $this->isPlainArrayProperty($left->var);
+            return $this->parseArrayDimAssignment($left, $right, null, $consume);
         }
         $code     = '';
         $value    = $this->parseExprAsValue($right);

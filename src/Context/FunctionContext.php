@@ -11,6 +11,7 @@ namespace TypePhp\Context;
 use PhpParser\Node;
 use PhpParser\Node\Expr;
 use SplObjectStorage;
+use TypePhp\Analysis\LocalStringFacts;
 use TypePhp\Analysis\SsaBuilder;
 use TypePhp\Type;
 
@@ -86,6 +87,7 @@ class FunctionContext
     public array $explicitNativeTypeVars = [];
     /** @var array<string, string> C++ initializers folded into function-scope local declarations. */
     public array $localVarInitializers = [];
+    public ?LocalStringFacts $localStrings = null;
     /**
      * Proven non-escaping local Closure candidates. These are declaration-site
      * plans only. Keep them after lowering so repeated parses of the same AST
@@ -98,7 +100,7 @@ class FunctionContext
     private array $nativeLocalClosures = [];
     /** @var array<string, Expr\Assign> */
     private array $literalArrayCandidates = [];
-    /** Proven immutable local array contents, indexed with PHP's normalized keys. */
+    /** @var array<string, array{shape:array, initializer:?Expr\Array_}> */
     private array $literalArrayShapes = [];
     private array $constantLiteralCandidates = [];
     /** @var array<string, Expr\Array_> Compile-time bindings with no runtime CV. */
@@ -123,6 +125,8 @@ class FunctionContext
     private array $ceWrappers = [];
     /** @var array<string, string> Process-stable class name => function-local zend_class_entry* variable. */
     private array $classEntryPtrs = [];
+    /** @var array<string, string> Per-invocation cache variables for calls inside loops. */
+    public array $localCallCaches = [];
     /** Reusable php::CallableScope local, created only when this function performs scoped calls. */
     private ?string $callableScopeVar = null;
     /** This function reads the late-static-bound class entry. */
@@ -133,6 +137,8 @@ class FunctionContext
     private bool $needsUserCodeCallableScope = false;
     public int $tmpVarIndex = 0;
     public array $arguments = [];
+    /** @var array<string, array{params: list<string>, result: string}> */
+    public array $callbackSignatures = [];
     /** @var array<string, true> Bindings protected by #[Immutable]. */
     public array $immutableVars = [];
     /** @var array<string, true> Immutable bindings which may contain object identity. */
@@ -152,6 +158,7 @@ class FunctionContext
     public ?array $closureReturnTypeCheck = null;
     public string $closureReturnTypeStr = '';
     public ?string $closureNativeReturnType = null;
+    public ?ClosureBodies $closureBodies = null;
 
     /** True if any break N (N > 1) appears in this function. */
     public bool $hasMultiLevelBreak = false;
@@ -193,6 +200,7 @@ class FunctionContext
         $this->typedRefBridgeScopes = [];
         $this->staticVars = [];
         $this->arguments = [];
+        $this->callbackSignatures = [];
         $this->immutableVars = [];
         $this->immutableObjectVars = [];
         $this->objects = [];
@@ -211,6 +219,7 @@ class FunctionContext
         $this->staticPropRefs = [];
         $this->ceWrappers = [];
         $this->classEntryPtrs = [];
+        $this->localCallCaches = [];
         $this->callableScopeVar = null;
         $this->needsCalledCe = false;
         $this->needsCalledClass = false;
@@ -224,6 +233,7 @@ class FunctionContext
         $this->closureReturnTypeCheck = null;
         $this->closureReturnTypeStr = '';
         $this->closureNativeReturnType = null;
+        $this->closureBodies = null;
     }
 
     public function addLocalVar(string $name, string $type): void
@@ -409,14 +419,19 @@ class FunctionContext
             && ($this->literalArrayCandidates[$assignment->var->name] ?? null) === $assignment;
     }
 
-    public function registerLiteralArrayShape(string $name, array $shape): void
+    public function registerLiteralArrayShape(string $name, array $shape, ?Expr\Array_ $initializer = null): void
     {
-        $this->literalArrayShapes[$name] = $shape;
+        $this->literalArrayShapes[$name] = ['shape' => $shape, 'initializer' => $initializer];
     }
 
     public function getLiteralArrayShape(string $name): ?array
     {
-        return $this->literalArrayShapes[$name] ?? null;
+        return $this->literalArrayShapes[$name]['shape'] ?? null;
+    }
+
+    public function getLiteralArrayInitializer(string $name): ?Expr\Array_
+    {
+        return $this->literalArrayShapes[$name]['initializer'] ?? null;
     }
 
     public function setConstantLiteralCandidates(array $candidates): void
@@ -556,13 +571,7 @@ class FunctionContext
     /** Commit container metadata and its local storage without changing parameter ABI. */
     public function registerStdStorage(string $name, array $info): void
     {
-        $type = match ($info['kind']) {
-            'array' => Type::STD_ARRAY,
-            'vector' => Type::STD_VECTOR,
-            'map' => Type::STD_MAP,
-            'ordered_map' => Type::STD_ORDERED_MAP,
-            default => throw new \LogicException('Unknown std container kind: ' . (string) $info['kind']),
-        };
+        $type = Type::stdContainerType($info['kind']);
         if (isset($this->varTypeDegradations[$name]) || $this->getTypedArrayContract($name) !== null) {
             throw new \LogicException('Std containers require fixed container storage');
         }
@@ -575,17 +584,16 @@ class FunctionContext
         $this->stdStorage[$name] = $info;
     }
 
+    /** Track aliases for foreach without allocating a local or duplicating the request root. */
+    public function registerStaticStdStorage(string $key, array $info, string $accessor): void
+    {
+        $info['staticAccessor'] = $accessor;
+        $this->stdStorage[$key] = $info;
+    }
+
     public function getStdStorageInfo(string $name): ?array
     {
         return $this->stdStorage[$name] ?? null;
-    }
-
-    public function bindStdBoxSource(string $name, string $source): void
-    {
-        if (!isset($this->stdStorage[$name])) {
-            throw new \LogicException('A Box source requires registered std container storage');
-        }
-        $this->stdStorage[$name]['boxExpr'] = $source;
     }
 
     public function isStdContainerIterating(string $name): bool
@@ -883,6 +891,7 @@ class FunctionContext
         $this->hoistedProps = [];
         $this->staticPropRefs = [];
         $this->classEntryPtrs = [];
+        $this->localCallCaches = [];
         $this->needsCalledCe = false;
         $this->needsCalledClass = false;
         $this->scopeLayouts = [];

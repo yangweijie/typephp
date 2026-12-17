@@ -11,6 +11,7 @@ namespace TypePhp\Generator;
 use TypePhp\Type;
 
 use TypePhp\Entity\ArgInfo;
+use TypePhp\Context\ClosureBodies;
 use TypePhp\Context\FunctionContext;
 use TypePhp\Transform\CompileTimeAttribute;
 use PhpParser\Node;
@@ -68,28 +69,70 @@ trait ClosureGenerator
     /** @return list<Node\ClosureUse> */
     private function collectArrowFunctionUses(Expr\ArrowFunction $expr): array
     {
-        $nodeFinder = new NodeFinder();
-        $vars = $nodeFinder->findInstanceOf($expr->expr, Variable::class);
-        $uses = [];
-        $params = [];
-
-        foreach ($expr->params as $i => $param) {
-            if ($param->var instanceof Variable) {
-                $params[$param->var->name] = $i;
+        $shadowed = [];
+        foreach ($expr->params as $param) {
+            if ($param->var instanceof Variable && is_string($param->var->name)) {
+                $shadowed[$param->var->name] = true;
             }
         }
 
-        foreach ($vars as $var) {
-            $varName = $this->escapeVarName($this->parseVariable($var));
-            if ($varName === 'this_'
-                or !$this->hasLocalVar($varName)
-                or isset($params[$var->name])
-                or isset($uses[$varName])) {
+        $uses = [];
+        $this->collectArrowReferencedVars($expr->expr, $shadowed, $uses);
+        return array_values($uses);
+    }
+
+    /**
+     * @param array<string, true> $shadowed
+     * @param array<string, Node\ClosureUse> $uses
+     */
+    private function collectArrowReferencedVars(mixed $value, array $shadowed, array &$uses): void
+    {
+        foreach (is_array($value) ? $value : [$value] as $node) {
+            if (!$node instanceof Node) {
                 continue;
             }
-            $uses[$varName] = new Node\ClosureUse($var);
+            if ($node instanceof Expr\Closure) {
+                $this->collectArrowReferencedVars($node->uses, $shadowed, $uses);
+                continue;
+            }
+            if ($node instanceof Expr\ArrowFunction) {
+                $innerShadowed = $shadowed;
+                foreach ($node->params as $param) {
+                    if ($param->var instanceof Variable && is_string($param->var->name)) {
+                        $innerShadowed[$param->var->name] = true;
+                    }
+                }
+                $this->collectArrowReferencedVars($node->expr, $innerShadowed, $uses);
+                continue;
+            }
+            if ($node instanceof Node\Stmt\ClassLike) {
+                continue;
+            }
+            if ($node instanceof Variable) {
+                if (!is_string($node->name)) {
+                    $this->collectArrowReferencedVars($node->name, $shadowed, $uses);
+                    continue;
+                }
+                if ($node->name === 'this'
+                    || isset($shadowed[$node->name])
+                    || $this->isSuperGlobal($node->name)
+                ) {
+                    continue;
+                }
+                $varName = $this->escapeVarName($node->name);
+                if ($varName === 'this_'
+                    || isset($uses[$varName])
+                    || !$this->hasVar($varName)
+                ) {
+                    continue;
+                }
+                $uses[$varName] = new Node\ClosureUse($node);
+                continue;
+            }
+            foreach ($node->getSubNodeNames() as $field) {
+                $this->collectArrowReferencedVars($node->{$field}, $shadowed, $uses);
+            }
         }
-        return array_values($uses);
     }
 
     protected function parseClosure(Expr\Closure $expr): string
@@ -108,6 +151,9 @@ trait ClosureGenerator
             return null;
         }
         $name = $this->parseIdentifier($assign->var);
+        if ($this->hasVar($name)) {
+            return null;
+        }
 
         $expr = $candidate['closure'];
         $uses = $expr instanceof Expr\ArrowFunction
@@ -592,29 +638,15 @@ trait ClosureGenerator
             $nativeReturn = null;
         }
         $contextRequired = $uses !== [] || (bool) $this->class || $this->methodDef !== null;
-        if ($compiled) {
-            // Let the target zif_handler type select the calling convention.
-            // Unary + forces __cdecl on MSVC, but Zend uses __vectorcall.
-            $code = $this->getIndent() . 'static const php::CompiledClosureSignature ' . $tmpVar
-                . '{ [](INTERNAL_FUNCTION_PARAMETERS) {' . PHP_EOL
-                . 'try {' . PHP_EOL;
-            if ($contextRequired) {
-                $code .= 'auto &context_ = php::getCompiledClosureContext(execute_data, ' . $tmpVar . ');' . PHP_EOL
-                    . '[[maybe_unused]] auto &this_ = context_.this_;' . PHP_EOL
-                    . '[[maybe_unused]] auto &vars_ = context_.vars_;' . PHP_EOL;
-            } else {
-                $code .= 'php::checkUnboundCompiledClosure(execute_data);' . PHP_EOL;
-            }
-            $code .= 'auto result_ = [&]() -> ' . ($nativeReturn ?? Type::VAR) . ' {' . PHP_EOL;
-        } else {
-            $code = $this->getIndent() . 'php::ClosureFn ' . $tmpVar . ' = []('
-                . 'INTERNAL_FUNCTION_PARAMETERS, ' . Type::OBJECT . ' &this_, '
-                . Type::ARGS . ' &vars_) -> ' . Type::VAR . ' {' . PHP_EOL;
-        }
-
         $closureMagicName = $this->getClosureMagicName($expr);
         $oriContext = $this->context;
-        $code .= $this->withFunctionContext(new FunctionContext(), function () use ($expr, $params, $uses, $isGenerator, $closureMagicName, $oriContext, $compiled, $nativeReturn): string {
+        $closureContext = new FunctionContext();
+        if ($compiled) {
+            // Do not recursively embed a handler and a return-value lambda in
+            // every enclosing handler. MSVC exhausts its compiler stack (#209).
+            $closureContext->closureBodies = $oriContext->closureBodies ?? new ClosureBodies($tmpVar . '_bodies');
+        }
+        $body = $this->withFunctionContext($closureContext, function () use ($expr, $params, $uses, $isGenerator, $closureMagicName, $oriContext, $compiled, $nativeReturn): string {
             $code = '';
             $this->context->inClosure = true;
             $this->context->closureNativeReturnType = $nativeReturn;
@@ -719,25 +751,42 @@ trait ClosureGenerator
 
             $this->indentLevel--;
             $this->context->inClosure = false;
-            if (!$compiled) {
-                $code .= '};' . PHP_EOL;
-            }
             return $code;
         });
         if ($compiled) {
+            $bodies = $closureContext->closureBodies;
+            $method = $bodies->add($nativeReturn ?? Type::VAR, $contextRequired, $body);
+            $code = $oriContext->closureBodies === null ? $bodies->render() : '';
+            // Let the target zif_handler select the calling convention.
+            // Unary + forces __cdecl on MSVC, but Zend uses __vectorcall.
+            $code .= $this->getIndent() . 'static const php::CompiledClosureSignature ' . $tmpVar
+                . '{ [](INTERNAL_FUNCTION_PARAMETERS) {' . PHP_EOL
+                . 'try {' . PHP_EOL;
+            $arguments = 'execute_data';
+            if ($contextRequired) {
+                $code .= 'auto &context_ = php::getCompiledClosureContext(execute_data, ' . $tmpVar . ');' . PHP_EOL;
+                $arguments .= ', context_.this_, context_.vars_';
+            } else {
+                $code .= 'php::checkUnboundCompiledClosure(execute_data);' . PHP_EOL;
+            }
             $writeReturn = match ($nativeReturn) {
                 Type::INT => 'ZVAL_LONG(return_value, result_);',
                 Type::FLOAT => 'ZVAL_DOUBLE(return_value, result_);',
                 Type::BOOL => 'ZVAL_BOOL(return_value, result_);',
                 default => 'result_.returnValueTo(return_value);',
             };
-            $code .= PHP_EOL . '}();' . PHP_EOL
+            $code .= 'auto result_ = ' . $method . '(' . $arguments . ');' . PHP_EOL
                 . $writeReturn . PHP_EOL
                 . '} catch (zend_object *) {' . PHP_EOL
                 . '    // Zend releases the callback frame before the outer PHPX boundary rethrows.' . PHP_EOL
                 . '}' . PHP_EOL
                 . '}, { ' . $this->genClosureParameterDescriptors($params)
                 . ' }, php::ClosureStrictTypes::Enabled, ' . $this->escapeBool($contextRequired) . ' };' . PHP_EOL;
+        } else {
+            $code = $this->getIndent() . 'php::ClosureFn ' . $tmpVar . ' = []('
+                . 'INTERNAL_FUNCTION_PARAMETERS, ' . Type::OBJECT . ' &this_, '
+                . Type::ARGS . ' &vars_) -> ' . Type::VAR . ' {' . PHP_EOL
+                . $body . '};' . PHP_EOL;
         }
 
         // Capture expressions belong to the restored enclosing context. Its
@@ -927,30 +976,42 @@ trait ClosureGenerator
                 'closure return value'
             );
         }
-        $code = $this->parseExpr($expr->expr);
-        if ($this->context->statements->hasBefore()) {
-            $beforeCode = implode(PHP_EOL, $this->context->statements->peekBefore());
-        } else {
-            $beforeCode = '';
-        }
+        [$code, $beforeStmts, $afterStmts] = $this->captureStmtLines(fn () => $this->parseExpr($expr->expr));
+        $beforeCode = $this->formatCapturedStmtLines($beforeStmts);
+        $afterCode = $this->formatCapturedStmtLines($afterStmts);
         if ($this->isCallExpr($expr->expr)) {
             $nativeCall = $expr->expr->getAttribute('nativeCall');
             if ($nativeCall and $this->getFunction($nativeCall)->returnType === Type::VOID) {
-                return $this->genArrowFunctionVoidReturn($beforeCode, $code);
+                return $this->genArrowFunctionVoidReturn($beforeCode, $code, $afterCode);
             }
         }
         if ($this->detectTypeOfExpr($expr->expr) === Type::VOID) {
-            return $this->genArrowFunctionVoidReturn($beforeCode, $code);
+            return $this->genArrowFunctionVoidReturn($beforeCode, $code, $afterCode);
         }
-        return $beforeCode . PHP_EOL . ($this->isClosureScalarReturnProven($expr->expr)
-            ? 'return ' . $code . ';'
-            : $this->genClosureReturnValue($code));
+        if ($this->isClosureScalarReturnProven($expr->expr)) {
+            if ($afterCode !== '') {
+                $tmpVar = $this->addTmpVar($this->detectTypeOfExpr($expr->expr));
+                return $beforeCode
+                    . $this->getIndent() . $tmpVar . ' = (' . $code . ');' . PHP_EOL
+                    . $afterCode
+                    . $this->getIndent() . 'return ' . $tmpVar . ';';
+            }
+            return $beforeCode . $this->getIndent() . 'return ' . $code . ';';
+        }
+        if ($afterCode !== '') {
+            $tmpVar = $this->addTmpVar(Type::VAR);
+            return $beforeCode
+                . $this->getIndent() . $tmpVar . ' = (' . $code . ');' . PHP_EOL
+                . $afterCode
+                . $this->getIndent() . $this->genClosureReturnValue($tmpVar);
+        }
+        return $beforeCode . $this->getIndent() . $this->genClosureReturnValue($code);
     }
 
-    protected function genArrowFunctionVoidReturn(string $beforeCode, string $exprCode): string
+    protected function genArrowFunctionVoidReturn(string $beforeCode, string $exprCode, string $afterCode = ''): string
     {
-        $code = $beforeCode . PHP_EOL . $exprCode . ';' . PHP_EOL;
-        return $code . $this->genClosureReturnNull();
+        $code = $beforeCode . $this->getIndent() . $exprCode . ';' . PHP_EOL . $afterCode;
+        return $code . $this->getIndent() . $this->genClosureReturnNull();
     }
 
     protected function genAnonymousClosureBody(Node\Expr\Closure $expr): string

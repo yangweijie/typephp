@@ -8,6 +8,19 @@ use TypePhp\Exception\TestError;
 
 final class CallCacheCodegenTest extends BaseTest
 {
+    public function testPureIntegerArgumentsCanBorrowLocalCallTargets(): void
+    {
+        global $translator;
+        $this->compile('closure-call-arguments.php');
+        $source = TYPEPHP_ROOT_PATH . '/phpunit/code/closure-call-arguments.php';
+        $code = file_get_contents($translator->getCppFile($source));
+
+        self::assertStringContainsString('typephp_call_cached(callback,', $code);
+        self::assertStringContainsString('typephp_call_method_cached(receiver, method,', $code);
+        self::assertSame(3, substr_count($code, 'php::copyValue(dynamic)'));
+        self::assertStringContainsString('php::copyValue(alias)', $code);
+    }
+
     public function testDynamicCallSitesUseRequestLocalTypePhpCaches(): void
     {
         global $translator;
@@ -33,13 +46,13 @@ final class CallCacheCodegenTest extends BaseTest
         self::assertStringNotContainsString('php::ArgList{', $code);
         self::assertSame(4, substr_count($code, 'typephp_call_method_cached('));
         self::assertSame(1, substr_count($code, 'typephp_call_method_scoped_cached('));
-        self::assertSame(3, substr_count($code, 'php::MethodCallCacheSlot::uncached()'));
+        self::assertSame(5, substr_count($code, 'get_method_call_cache(MethodCallCacheId{'));
         self::assertSame(0, substr_count($code, 'php::callScoped('));
         self::assertSame(0, substr_count($code, '.call(method'));
         self::assertStringContainsString('.call(get_persistent_method(', $code);
 
         self::assertStringContainsString('php::FunctionCallCacheSlot function_call_cache_map[1]', $extension);
-        self::assertStringContainsString('php::MethodCallCacheSlot method_call_cache_map[2]', $extension);
+        self::assertStringContainsString('php::MethodCallCacheSlot method_call_cache_map[5]', $extension);
         self::assertStringContainsString('get_function_call_cache(FunctionCallCacheId cache_id)', $extension);
         self::assertStringContainsString('get_method_call_cache(MethodCallCacheId cache_id)', $extension);
     }

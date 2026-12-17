@@ -1,5 +1,7 @@
 # Native Class Object 设计与实现
 
+本文沿用的 Native Class Object 指 Native Class 的实例，统一称为 Native Object。参见[术语表](GLOSSARY.md)。
+
 > 状态：核心方案已实现，正在进行最终整体验证。固定布局、Native Call、精确 tracing GC、
 > 构造/克隆/析构、Trait、Getter/Setter、Property Hook、抽象类、单继承、有限虚分派、
 > Interface 编译期契约及项目级 global slot 预发现均已落地。逐项实现证据见
@@ -26,7 +28,7 @@ Native Class Object 面向少量要求极致性能的场景。它只允许在静
 7. Getter、Setter、Property Hook 等静态特性可以被 C++ 编译器内联。
 8. Native Class 编译器实现放在独立目录中，避免将特殊规则散布到现有编译器代码。
 9. 不为了兼容少量依赖 ZendVM 的特性牺牲主要路径的性能和可维护性。
-10. 所有属性必须显式声明类型，禁止依靠首次赋值推断属性布局。
+10. 所有实例属性必须显式声明类型，禁止依靠首次赋值推断属性布局。
 11. 除 `bool`、`int`、`float` 外，允许属性保存 string、array、object、Stream、mixed 等合法且受支持的 PHP/TypePHP 类型。
 
 ## 3. 非目标
@@ -202,7 +204,7 @@ GC header 的 `NativeTypeDescriptor` 始终记录最派生的动态类型。即�
 
 ## 6. 属性类型与存储
 
-Native Class 的每一个实体属性都必须具有显式类型：
+Native Class 的每一个实例字段都必须具有显式类型：
 
 ```php
 #[Native]
@@ -262,7 +264,7 @@ final class InvalidContext
 
 PHP 本身不允许将 `resource` 写成属性类型；TypePHP 中的 stream resource 应使用已有的 `Stream` 伪类型声明。`void`、`never`、`callable` 等 PHP 本身禁止用于属性声明的类型，在 Native Class 中同样禁止。
 
-以下类型明确禁止作为 Native Class 属性类型：
+以下类型不能用于 Native Class 实例属性：
 
 - `Box`
 - `std\array`
@@ -490,7 +492,7 @@ static void trace_a(void *ptr, NativeMarkVisitor &visitor) {
 
 `php::Str`、`php::Array`、`php::Object`、`php::Var` 和 Stream 字段由 Zend 引用计数管理，但它们不能反向保存 Native Object，因此无需由 Native GC 深入扫描。
 
-禁止 Native Object 进入 PHP Array、Box 和 Zend Object，是保证 Native 对象图封闭且可精确遍历的重要条件。局部 Std Container 是例外：当元素类型明确写成 Native Class 时，容器直接保存 typed Native pointer，并由独立的容器 Root Frame 在 GC 标记阶段遍历其当前元素。该 Root Frame 跟踪容器而不是元素地址，因此 vector/map 扩容搬迁不会产生悬空 root。
+禁止 Native Object 进入 PHP Array、Box 和 Zend Object，是保证 Native 对象图封闭且可精确遍历的重要条件。局部和 Native Class 静态属性中的 Std Container 是例外。当元素类型明确写成 Native Class 时，容器直接保存 typed Native pointer，并由独立的容器 Root Frame 在 GC 标记阶段遍历其当前元素。该 Root Frame 跟踪容器而不是元素地址，因此 vector/map 扩容搬迁不会产生悬空 root。
 
 ### 8.3 Root 管理
 
@@ -868,19 +870,68 @@ Native Class 的字段可以保存 `php::Var`、`php::Array` 或 `php::Object`�
 - 作为 `call_user_func()` 等动态 callback 的 receiver。
 - 保存到 ZendVM 全局变量或对象属性中。
 
-Box 不能保存 Native Object。Std Container 不能作为 Native Class 属性，但局部
-`std::array`、`std::vector`、`std::map` 和 `std::orderedMap` 可以使用具体
+Box 不能保存 Native Object。局部容器和 Native Class 的静态容器属性均可使用
+`std::array`、`std::vector`、`std::map` 和 `std::orderedMap`。它们可以使用具体
 `NativeClass::class` 作为 value type，并保存该类或其 Native 子类。普通 PHP array
 仍然不能保存 Native Object。
 
-TypePHP 当前的 Std Container 本身就只允许作为函数内的局部变量，不允许作为
-global/static，因此不存在需要为 Native 元素另外设计的长期容器所有权。Native 元素
-Std Container 进一步要求它是函数顶层的局部变量。编译器为该局部容器生成与其
-词法生命周期一致的 `NativeContainerRootFrame`；因此它不能保存到 global/static、
-Zend 或 Native 属性、PHP array，也不能被返回、取引用、捕获进 Closure/arrow
-function，或通过 `toArray()`/`toAny()` 等方式转换。上述行为都会让保存裸指针的
-`StdContainerBox` 比 root frame 活得更久，必须在编译期统一拒绝。读取或写入单个
-typed Native 元素仍然保持在 Native 指针模型内，不属于容器逃逸。
+含 Native 元素的局部容器由创建它的函数顶层局部变量持有。编译器为它生成 C++ 存储和
+容器 GC 根。直接调用函数或方法时，可以用 `std::array<T, N>`、`std::vector<T>`、`std::map<K, T>` 或 `std::orderedMap<K, T>` 声明参数。编译器要求容器种类、键类型、
+元素类和数组各维大小完全匹配。参数不写 `&`。
+
+```php
+#[Native]
+class Foo { public int $value; }
+
+function bar(std::map<string, Foo> $map): void
+{
+    echo $map['user']->value;
+}
+
+function main(): void
+{
+    $map = std::map<string, Foo>();
+    $obj = new Foo();
+    $obj->value = 2009;
+    $map['user'] = $obj;
+    bar($map); // 2009
+}
+```
+
+`bar` 接收 `php::StdMap<php::Str, php_foo *> &`。如果 `baz` 的参数注解与 `bar`
+完全一致，`bar` 可以多次调用 `baz($map)`。各层调用共享同一容器，修改对调用方
+可见。调用期间由原持有者的 GC 根跟踪当前元素。
+
+### Native Class 的静态容器属性
+
+沿用上例的 `Foo` 和 `bar`，可以把容器声明为 Native Class 的静态属性。直接传参时，函数对元素的修改会保留在静态属性中。
+
+```php
+#[Native]
+class Registry
+{
+    public static std::map<string, Foo> $map;
+}
+
+function main(): void
+{
+    $user = new Foo();
+    $user->value = 2009;
+    Registry::$map['user'] = $user;
+    bar(Registry::$map); // 2009
+    unset(Registry::$map['user']);
+}
+```
+
+四种泛型容器都支持具体 Native Class 元素。静态容器属性省略默认值。每个请求独立初始化容器，Map 和 Vector 初始为空，定长数组的元素初始为 `null`。请求级 GC 根跟踪当前元素，即使写入它们的函数已返回。每个请求都会重新登记 GC 根。
+
+**PHP-FPM 扩展模式**下，同一 worker 可以连续处理多个请求。PHPX 在回收 Native 对象前停止静态容器访问，`php::request_shutdown()` 返回后清除键和值。下一次请求复用空容器。Vector 可以保留容量，Map 通常保留桶，OrderedMap 释放树节点，定长数组逐项置空。大容器会增加每次请求结束时的清理开销，也可能使 worker 长期保留峰值容量。普通 `bin` 程序只有一个请求，在进程退出时清理一次。
+
+可用具体类名、`self::` 或 `parent::` 访问。未重新声明属性的子类共享父类的容器。允许下标操作、`count`、按值 `foreach` 及类型完全匹配的直接传参。属性本身不能整体赋值、取引用或 `unset`。不支持动态属性名或 `static::` 晚期静态绑定。
+
+编译器拒绝 `$map->toAny()`、`std::any($map)` 和 Box 转换。`std::list<T>`、`std::dict<K, V>`
+底层使用 PHP 数组，即使值类型为 `any` 也不能存入 `$map`。容器不能存入
+global、函数内 static 变量、实例属性或 Zend 类属性，不能返回、捕获、取 PHP 引用或传入 ZendVM 动态调用。
 
 任何跨越 ZendVM 边界的行为都应在编译期抛出 FatalError。编译器不得静默装箱或降级，因为这会使性能模型不可预测。
 
@@ -902,7 +953,7 @@ point->x = 1.0;
 echo(point->x);
 ```
 
-所有实体属性必须显式声明类型。初版不支持动态属性、字符串属性名、`__get()` 和 `__set()`。
+所有实例字段必须显式声明类型。初版不支持动态属性、字符串属性名、`__get()` 和 `__set()`。
 
 Visibility 只在编译期检查，不生成运行时访问控制元数据。
 
@@ -931,6 +982,36 @@ PHP 源码中的 `private string $name` 不生成 C++ `private:`。这是因为�
 - 编译器生成的辅助代码。
 
 Native Object 不能进入动态调用、Reflection 或 ZendVM，因此不存在运行时绕过 visibility 的合法入口。手工编写 C++ 代码直接访问字段不属于 TypePHP 语言兼容范围。
+
+### 11.2 仅限 AOT 的静态属性
+
+静态属性由声明类和属性名确定，所有实例共享同一个请求级符号。它不占用 Native Object 的实例空间，也不会注册到 Zend 类表、静态属性表或 `$GLOBALS`。只有 TypePHP AOT 代码能直接读写它。加载扩展的 PHP 脚本不能通过反射或类名访问该属性。
+
+```php
+#[Native]
+class State
+{
+    public static int $calls = 0;
+    public static float $weight = 1.5;
+    public static array $events = [];
+    public static mixed $context;
+    public static ?stdClass $options = null;
+    public static ?State $current = null;
+}
+
+function update(): void
+{
+    State::$calls++;
+    State::$events[] = State::$calls;
+    State::$context = 'ready';
+    State::$options = new stdClass();
+    State::$current = new State();
+}
+```
+
+静态属性接受 TypePHP 支持的属性类型。省略类型时使用 `php::Var`。`self::`、`parent::` 和具体类名遵循属性的可见性与继承规则。子类没有重新声明时与父类共享同一份存储，兼容的重新声明拥有独立存储。静态属性名必须在编译期确定。不能对槽本身取 PHP 引用，也不支持 `static::` 晚期静态绑定。
+
+槽本身不参与 Native GC。标量按值保存。字符串、数组、普通 PHP 对象和动态值沿用 PHPX 的引用计数，在请求结束时释放。保存 Native Object 的指针槽作为请求级 GC 根，防止对象在仍可通过属性访问时被回收。保存 Native Object 的 Std 容器在请求结束后清空并复用，详见上文的静态容器示例。
 
 ## 12. Getter、Setter 和生成器注解
 
@@ -1329,10 +1410,12 @@ $json = json_encode($nativeObject->toArray());
 | Native Object 作为 PHP array key | 不支持；编译期 FatalError |
 | Native Object 作为 `[]` receiver | 实现 `ArrayAccess` 时支持直接读写、追加、`isset`、`empty`、`??` 和 `unset`；直接生成 Native `offset*()` 调用 |
 | Native `ArrayAccess` 元素间接修改 | 不支持 `++/--`、复合赋值、`??=`、嵌套写入、属性写入和取引用；编译期 FatalError |
-| Box/Std Container 属性 | 不支持 |
+| Box/Std Container 实例属性 | 不支持 |
+| Native Class 静态属性 | 仅在 AOT 代码中访问，按请求初始化和清理 |
 | Box 保存 Native Object | 不支持 |
 | 局部 Std Container 保存 Native Object | 仅支持函数顶层局部变量和具体 Native class value type；容器 Root Frame 参与 GC tracing |
-| Native 元素 Std Container 转 PHP array/mixed 或作为 PHP 参数 | 不支持；裸指针不得越过 ZendVM value boundary |
+| Native Class 静态 Std Container | 每个请求独立初始化并跟踪 Native 元素，支持下标访问和直接传参 |
+| 传递含 Native 元素的 Std Container | 仅支持类型完全匹配的直接调用，生成 C++ 引用参数 |
 | Native Class 属性循环引用 | 支持，指针字段加 Native tracing GC |
 | TypePHP global/static local | 支持；ZTS 使用 thread-local request roots，RSHUTDOWN 清理 |
 | `$GLOBALS` 访问 Native global | 字面量或编译期可求值的字符串常量映射到同一 C++ slot；动态键不支持 Native Object |
