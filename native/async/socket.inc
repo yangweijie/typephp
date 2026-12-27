@@ -1,11 +1,14 @@
 <?php
 
-namespace TypePhp\Async;
+namespace Std;
 
 use Swoole\Coroutine\Socket as SwooleSocket;
+use TypePhp\Async\AsyncHandle;
 
 final class Socket
 {
+    use AsyncHandle;
+
     private object $handle;
 
     private function __construct(object $handle)

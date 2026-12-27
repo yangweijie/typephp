@@ -10,12 +10,14 @@ namespace TypePhp\Parser;
 use PhpParser\Node;
 use PhpParser\NodeAbstract;
 use TypePhp\Analysis\ObjectBindingAnalyzer;
+use TypePhp\Analysis\ReturnFlow;
 use TypePhp\Type;
 
 trait ConditionalControlTrait
 {
     protected function prepareObjectBindingFacts(NodeAbstract|array|null $body): void
     {
+        $this->context->functionStatements = is_array($body) ? $body : [];
         $unsafe = [];
         foreach ((new ObjectBindingAnalyzer())->analyze($body) as $name => $_) {
             $unsafe[$name === '*' ? '*' : $this->escapeVarName($name)] = true;
@@ -39,6 +41,10 @@ trait ConditionalControlTrait
 
     protected function parseIf(Node\Stmt\If_ $v): string
     {
+        $update = $this->mapCounterUpdate($v);
+        if ($update !== null) {
+            return $this->parseStmts([$update]);
+        }
         $arms = [[$v->cond, $v->stmts]];
         foreach ($v->elseifs as $elseif) {
             $arms[] = [$elseif->cond, $elseif->stmts];
@@ -46,6 +52,47 @@ trait ConditionalControlTrait
 
         return $this->parseBeforeStmtLines()
             . $this->parseIfChain($arms, $v->else, 0) . PHP_EOL;
+    }
+
+    // An int map has no null values and += inserts zero on a miss. Reuse
+    // normal compound lowering for both arms when the same delta is added.
+    private function mapCounterUpdate(Node\Stmt\If_ $if): ?Node\Stmt\Expression
+    {
+        $test = $if->cond;
+        $negated = $test instanceof Node\Expr\BooleanNot;
+        if ($negated) {
+            $test = $test->expr;
+        }
+        if (!$test instanceof Node\Expr\Isset_ || count($test->vars) !== 1
+            || $if->elseifs || !$if->else || count($if->stmts) !== 1 || count($if->else->stmts) !== 1) {
+            return null;
+        }
+        $hit = $negated ? $if->else->stmts[0] : $if->stmts[0];
+        $miss = $negated ? $if->stmts[0] : $if->else->stmts[0];
+        $slot = $test->vars[0];
+        if (!$hit instanceof Node\Stmt\Expression || !$hit->expr instanceof Node\Expr\AssignOp\Plus
+            || !$miss instanceof Node\Stmt\Expression || !$miss->expr instanceof Node\Expr\Assign
+            || !$slot instanceof Node\Expr\ArrayDimFetch || !$slot->var instanceof Node\Expr\Variable
+            || !is_string($slot->var->name) || !$slot->dim instanceof Node\Expr\Variable || !is_string($slot->dim->name)) {
+            return null;
+        }
+        $info = $this->getStdContainerInfo($slot);
+        $key = $this->escapeVarName($slot->dim->name);
+        if (($info['kind'] ?? null) !== 'map' || $info['type'] !== Type::INT
+            || !$this->hasLocalVar($key) || $this->getRawVarType($key) !== $info['keyType']) {
+            return null;
+        }
+        foreach ([$hit->expr->var, $miss->expr->var] as $access) {
+            if (!$access instanceof Node\Expr\ArrayDimFetch || !$access->var instanceof Node\Expr\Variable
+                || !$access->dim instanceof Node\Expr\Variable || $slot->var->name !== $access->var->name
+                || $slot->dim->name !== $access->dim->name) {
+                return null;
+            }
+        }
+        $delta = $hit->expr->expr;
+        $initial = $miss->expr->expr;
+        return $delta instanceof Node\Scalar\Int_ && $initial instanceof Node\Scalar\Int_
+            && $delta->value === $initial->value ? $hit : null;
     }
 
     protected function parseIfChain(array $arms, ?Node\Stmt\Else_ $else, int $index): string
@@ -66,8 +113,14 @@ trait ConditionalControlTrait
                 unset($bindings[$name]);
             }
         }
+        $incoming = $this->context->callbackSignatures;
+        $unbound = $this->context->unboundBranchLocals;
+        $localCount = count($this->context->localVars);
         $code .= $this->context->withRefinedObjectClasses($bindings, fn() => $this->parseBlockStmts($stmts));
         $hasTail = isset($arms[$index + 1]) || ($else && !$this->isEmptyStmtList($else->stmts));
+        $taken = $this->context->callbackSignatures;
+        $this->context->callbackSignatures = $incoming;
+        $this->context->unboundBranchLocals = $unbound + array_slice($this->context->localVars, $localCount, null, true);
         if ($hasTail) {
             $code .= $this->getIndent() . '} else {' . PHP_EOL;
             $tail = $this->withIndentedBlock(fn() => $this->parseIfChain($arms, $else, $index + 1));
@@ -77,7 +130,35 @@ trait ConditionalControlTrait
             }
         }
         $code .= $this->getIndent() . '}';
+        $other = $this->context->callbackSignatures;
+        $this->context->unboundBranchLocals = $unbound;
+        if ($taken !== $other && ReturnFlow::canFallThrough($stmts)) {
+            $tailReturns = $else && !ReturnFlow::canFallThrough($else->stmts);
+            for ($i = $index + 1; $tailReturns && isset($arms[$i]); ++$i) {
+                $tailReturns = !ReturnFlow::canFallThrough($arms[$i][1]);
+            }
+            $this->context->callbackSignatures = $tailReturns ? $taken
+                : $this->mergeCallbackBindings($cond, $taken, $other);
+        }
         return $code;
+    }
+
+    private function mergeCallbackBindings(Node\Expr $condition, array $left, array $right): array
+    {
+        $common = array_intersect_key($left, $right);
+        foreach ($common as $name => $signature) {
+            if ($signature !== $right[$name]) {
+                $this->fatalError($condition, 'Conditional assignment requires a matching callback signature');
+            }
+        }
+        // Native callbacks have no dynamic representation. Retain the storage
+        // type across partial assignments and check definite assignment on read.
+        foreach (array_diff_key($left + $right, $common) as $name => $signature) {
+            if ($this->isNativeCallback($signature)) {
+                $common[$name] = $signature;
+            }
+        }
+        return $common;
     }
 
     private function getInstanceofBranchBindings(Node\Expr $condition): array

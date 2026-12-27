@@ -18,6 +18,7 @@ use TypePhp\Exception\DynamicCall;
 use TypePhp\Exception\PlaceHolder;
 use TypePhp\Generator\Symbol;
 use TypePhp\Resolver\Reflection;
+use TypePhp\Transform\NativePropertyTypeLowering;
 use TypePhp\Transform\PropertyHookLowering;
 use TypePhp\Syntax\GenericLowering;
 use TypePhp\Type;
@@ -316,6 +317,10 @@ trait MethodCallTrait
         if ($exactReceiver || isset($this->context->exactObjects[$object]) || $this->isFinalClass($class)
             || ($declaration->flags & (Modifiers::FINAL | Modifiers::PRIVATE))) {
             $target = $declaration;
+        } elseif ($this->isBuildModeLib()) {
+            // Consumers can override methods outside the library's class graph.
+            // Keep this mode-dependent decision out of the cached analysis.
+            return false;
         } else {
             $target = $analysis->uniqueImplementation($class, $method);
         }
@@ -436,6 +441,25 @@ trait MethodCallTrait
             return $this->parseGenericFactory($expr);
         }
         $func = strtolower($this->parseIdentifier($expr->name));
+        if ($func === 'buffer') {
+            if ($this->isWasiTarget() || $this->isNanoMode()) {
+                $this->fatalError($expr, 'std::buffer() requires the Zend runtime');
+            }
+            $args = $expr->args;
+            if (count($args) > 1 || ($args && (!$args[0] instanceof Node\Arg || $args[0]->unpack
+                || ($args[0]->name !== null && $args[0]->name->name !== 'str') || $args[0]->byRef))) {
+                $this->fatalError($expr, 'std::buffer() expects zero or one string argument named $str');
+            }
+            $expr->setAttribute(self::ATTR_LOWERED_TYPE, Type::OBJECT);
+            if (!$args) {
+                return 'php::buffer::create()';
+            }
+            $source = $args[0]->value;
+            if (!in_array($this->detectTypeOfExpr($source), [Type::STR, Type::VAR, Type::REF], true)) {
+                $this->fatalError($source, 'std::buffer() expects a string');
+            }
+            return 'php::buffer::create(' . $this->parseExprAsValue($source) . ')';
+        }
         if ($func === 'any') {
             return $this->parseAnyCompileTimeCall($expr);
         }
@@ -514,6 +538,64 @@ trait MethodCallTrait
     }
 
 
+    /** Select the lexical implementation but forward the receiver for static:: inside it. */
+    private function directParentCall(Expr\StaticCall $expr, string $parent, string $method): ?string
+    {
+        if ($this->debug || $expr->args || !$this->methodDef || ($this->methodDef->flags & Modifiers::STATIC)
+            || $this->context->inClosure || $this->classDef->trait || !$this->hasClass($parent)) {
+            return null;
+        }
+        $class = $this->getClass($parent);
+        $definition = $class->methods[strtolower($method)] ?? null;
+        $function = $definition?->functionDef;
+        if (!$function || $function->stub || $definition->traitOrigin !== '' || $definition->node?->attrGroups
+            || $function->argInfoList || $function->returnsByRef || $function->generator || $function->hasMultiReturn()
+            || !in_array($function->returnType, [Type::INT, Type::BOOL, Type::FLOAT], true)) {
+            return null;
+        }
+        $native = $this->getNativeMethodName($class, $definition);
+        if (!$this->hasFunction($native)) {
+            return null;
+        }
+        $expr->setAttribute(self::ATTR_LOWERED_TYPE, $function->returnType);
+        return self::PREFIX . $native . '(this_)';
+    }
+
+    /** Native classes have no Zend class entry, including for scoped calls. */
+    private function parseNativeScopedCall(Expr\StaticCall $expr, string $class, bool $lexical): string
+    {
+        if (!$this->isIdExpr($expr->name)) {
+            $this->fatalError($expr, 'Dynamic method names are not supported for Native classes');
+        }
+        if ($expr->isFirstClassCallable()) {
+            $this->fatalError($expr, 'Native object methods cannot be converted to Zend closures');
+        }
+        $method = $this->parseIdentifier($expr->name);
+        if (strtolower($method) === '__destruct') {
+            $this->fatalError($expr, 'Explicit calls to native object destructors are not supported');
+        }
+        $native = $this->getNativeMethod($expr, $class, $method);
+        if ($native === false) {
+            $this->fatalError($expr, "Native class `{$class}` has no method `{$method}()`");
+        }
+        $function = $this->getFunction($native);
+        $owner = $this->getClass($function->declaringClass);
+        $static = $owner->getMethod($method)->flags & Modifiers::STATIC;
+        if (!$static && (!$lexical || !$this->methodDef || ($this->methodDef->flags & Modifiers::STATIC))) {
+            $this->fatalError($expr, "Non-static Native method `{$class}::{$method}()` cannot be called statically");
+        }
+        if ($this->shouldUseDynamicCallForNativeArgs($native, $expr->args)) {
+            $this->fatalError($expr, 'Native methods cannot use argument unpacking that requires dynamic dispatch');
+        }
+        $expr->setAttribute('nativeCall', $native);
+        $expr->setAttribute(self::ATTR_LOWERED_TYPE, $this->getNativeCallResultStorageType($function));
+        $args = $this->parseNativeCallArgs($expr->args, $native, materializeTrailingDefaults: true);
+        $call = ($static ? '' : 'this_.') . $this->getNativeObjectCppName($owner) . '::'
+            . $this->getNativeObjectMethodCppName($method) . '('
+            . $this->nativeResultArguments($expr, $function, $args) . ')';
+        return $this->checkNativeStubResult($function, $this->externalNativeCall($owner, $call, $method));
+    }
+
     protected function parseParentMethodCall(Expr\StaticCall $expr): string
     {
         if (!$this->classDef->extends) {
@@ -521,24 +603,7 @@ trait MethodCallTrait
         }
         $parentClass = $this->classDef->extends;
         if ($this->classDef->nativeObject) {
-            if (!$this->isIdExpr($expr->name)) {
-                $this->fatalError($expr, 'Dynamic parent method calls are not supported for native objects');
-            }
-            $method = $this->parseIdentifier($expr->name);
-            if (strtolower($method) === '__destruct') {
-                $this->fatalError($expr, 'Explicit calls to native object destructors are not supported');
-            }
-            $nativeFunc = $this->getNativeMethod($expr, $parentClass, $method);
-            if ($nativeFunc === false) {
-                $this->fatalError($expr, "Native parent class `{$parentClass}` has no method `{$method}()`");
-            }
-            return 'this_.' . $this->getNativeObjectCppName($parentClass) . '::'
-                . $this->getNativeObjectMethodCppName($method) . '('
-                . $this->parseNativeCallArgs(
-                    $expr->args,
-                    $nativeFunc,
-                    materializeTrailingDefaults: true,
-                ) . ')';
+            return $this->parseNativeScopedCall($expr, $parentClass, true);
         }
         $staticCall = false;
         if ($this->isIdExpr($expr->name)) {
@@ -550,6 +615,9 @@ trait MethodCallTrait
                 $this->fatalError($expr, "Cannot access private method `{$parentClass}::{$method}()` via parent::");
             }
             $staticCall = (bool) ($this->getMethodFlags($parentClass, $method) & Modifiers::STATIC);
+            if (!$staticCall && ($direct = $this->directParentCall($expr, $parentClass, $method)) !== null) {
+                return $direct;
+            }
             $methodPtr = $this->getMethodPtr($parentClass, $method);
         } else {
             $method = '';
@@ -594,8 +662,78 @@ trait MethodCallTrait
         return $this->parseChainedExpr($expr->var, self::OP_REFVAL);
     }
 
+    private function canBindConstantMethod(Expr\MethodCall $call, string $class, string $name): bool
+    {
+        $method = $this->getClass($class)->getMethod($name);
+        $function = $method->functionDef;
+        if (($method->flags & (Modifiers::STATIC | Modifiers::PROTECTED | Modifiers::PRIVATE))
+            || !$function || $function->returnsByRef || $function->stub || !$function->returnTypeUndeclared
+            || count($function->argInfoList) !== count($call->args)) {
+            return false;
+        }
+        foreach ($function->argInfoList as $i => $parameter) {
+            $arg = $call->args[$i];
+            if (!$parameter->undeclared || $parameter->byRef || $parameter->variadic
+                || !$arg instanceof Node\Arg || $arg->name || $arg->byRef || $arg->unpack) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    /**
+     * Keep effectful receivers and arguments on the ordinary call path so PHP
+     * evaluation order and named arguments are preserved. The native entry
+     * still validates the object before accessing its private storage.
+     *
+     * @return array{string, string}|null
+     */
+    private function directBufferMethod(Expr\MethodCall $expr): ?array
+    {
+        if (!$expr->var instanceof Expr\Variable || !is_string($expr->var->name)
+            || !$expr->name instanceof Node\Identifier || $this->isWasiTarget() || $this->isNanoMode()) {
+            return null;
+        }
+        $method = strtolower($expr->name->name);
+        $signature = match ($method) {
+            'length', 'capacity' => [$method, Type::INT, []],
+            'tostring', '__tostring' => ['toString', Type::STR, []],
+            'clear' => [$method, Type::VOID, []],
+            'reserve', 'resize' => [$method, Type::VOID, [Type::INT]],
+            'append' => [$method, Type::VOID, [Type::STR]],
+            'write' => [$method, Type::VOID, count($expr->args) === 3
+                ? [Type::INT, Type::STR, Type::INT] : [Type::INT, Type::STR]],
+            'read' => [$method, Type::STR, [Type::INT, Type::INT]],
+            default => null,
+        };
+        if ($signature === null || count($expr->args) !== count($signature[2])
+            || strcasecmp($this->detectClassOfExpr($expr->var), 'buffer') !== 0) {
+            return null;
+        }
+        foreach ($expr->args as $i => $arg) {
+            if (!$arg instanceof Node\Arg || $arg->name || $arg->unpack || $arg->byRef
+                || (!$arg->value instanceof Expr\Variable && !$arg->value instanceof Node\Scalar\Int_
+                    && !$arg->value instanceof Node\Scalar\String_)
+                || !$this->isPureCompositionValue($arg->value, $signature[2][$i])) {
+                return null;
+            }
+        }
+        return [$signature[0], $signature[1]];
+    }
+
     protected function parseMethodCall(Expr\MethodCall $expr): string
     {
+        $first = $expr->args[0] ?? null;
+        if ($first instanceof Node\Arg && $first->value->hasAttribute(NativePropertyTypeLowering::INLINE_WIDTHS)
+            && !isset($this->stdMethodReceiver($expr)['decl'])) {
+            $this->fatalError($first, 'Fixed-width callbacks require a C++ Std container algorithm');
+        }
+        if ($expr->hasAttribute(GenericLowering::CLOSURE_CONVERSION)) {
+            return $this->parseClosureConversion($expr);
+        }
+        if ($expr->hasAttribute(GenericLowering::BOX_CONVERSION)) {
+            $this->fatalError($expr, $expr->name->toString() . ' requires assignment to a new top-level local variable');
+        }
         if ($this->isInstanceofKeywordCall($expr)) {
             if ($this->containsNullsafeChain($expr->var)) {
                 return $this->parseNullsafeExpr($expr);
@@ -608,12 +746,33 @@ trait MethodCallTrait
         if ($this->containsNullsafeChain($expr->var)) {
             return $this->parseNullsafeExpr($expr);
         }
+        if (($bufferMethod = $this->directBufferMethod($expr)) !== null) {
+            $bufferArgs = [$this->parseIdentifier($expr->var)];
+            foreach ($expr->args as $arg) {
+                $bufferArgs[] = $this->parseExprAsValue($arg->value);
+            }
+            $expr->setAttribute(self::ATTR_LOWERED_TYPE, $bufferMethod[1]);
+            return 'php::buffer::' . $bufferMethod[0] . '(' . implode(', ', $bufferArgs) . ')';
+        }
+        if ($this->nativeEnumDeclarations && $this->isNativeEnum($enum = $this->detectClassOfExpr($expr->var))) {
+            return $this->parseNativeEnumCall($expr, $enum);
+        }
+        if (($container = $this->stdMethodReceiver($expr)) !== null) {
+            return $this->parseStdMethod($expr, $container);
+        }
+        if ($expr->name instanceof Node\Identifier && strcasecmp($expr->name->name, 'clear') === 0
+            && $this->isFixedContainerBinding($expr->var)) {
+            return $this->parseContainerClear($expr);
+        }
+        if ($expr->name instanceof Node\Identifier && strcasecmp($expr->name->name, 'reserve') === 0
+            && ($this->isFixedContainerBinding($expr->var) || $this->boxedContract($expr->var) !== null)) {
+            return $this->parseContainerReserve($expr);
+        }
         $normalized = $this->parseNormalizedBuiltinSyntax($expr);
         if ($normalized !== false) {
             return $normalized;
         }
-        if ($this->isNamedMethod($expr->name)
-            && in_array($expr->name->toString(), ['toStdList', 'toStdDict'], true)) {
+        if ($expr->hasAttribute(GenericLowering::ARRAY_CONVERSION)) {
             return $this->parseTypedArrayConversionCall($expr);
         }
 
@@ -694,7 +853,9 @@ trait MethodCallTrait
             if (!$this->hasVar($object)) {
                 $this->errorUndefinedVariable($expr->var);
             }
-            if ($this->isTypedObject($object)) {
+            if ($this->isNativeObjectVar($object)) {
+                $class = $this->getNativeObjectVarClass($object);
+            } elseif ($this->isTypedObject($object)) {
                 $class = $this->getObjectType($object);
             } elseif ($object === 'this_') {
                 // $this is statically typed as the current class inside a constructor/method, so abstract methods and other by-reference parameter signatures can be resolved
@@ -754,6 +915,17 @@ trait MethodCallTrait
             && !$this->isNativeObjectClass($class);
         $typedPropertyReceiver = $typedPropertyReceiver || $typedObjectReceiver;
 
+        // A constant name alone never proves the receiver. Only use a real
+        // public declaration on an exact object, after keyword resolution.
+        if ($typedObjectReceiver && isset($this->context->exactObjects[$object])
+            && $expr->name instanceof Expr\Variable && !$expr->isFirstClassCallable()
+            && ($name = $this->knownCallName($expr->name)) !== null
+            && !isset(self::KEYWORD_METHOD_MAP[$name]) && !str_starts_with($name, '__')
+            && $this->hasClass($class) && $this->getClass($class)->hasMethod($name)
+            && $this->canBindConstantMethod($expr, $class, $name)) {
+            $expr = clone $expr;
+            $expr->name = new Node\Identifier($name, $expr->name->getAttributes());
+        }
         $magicMethod = false;
         $method = $this->methodNameToStr($expr->name, literal: true);
         // Keep the statically named method available to every later branch.
@@ -923,23 +1095,21 @@ trait MethodCallTrait
                 if ($this->isNativeVirtualMethod($declaringClass, $declaringMethod)) {
                     $call = $this->getNativeObjectMemberReceiver($object)
                         . $this->getNativeVirtualMethodName($declaringClass, $methodName);
-                    if ($expr->args === []) {
-                        return $call . '()';
-                    }
-                    return $call . '(' . $this->parseNativeCallArgs(
+                    $args = $expr->args === [] ? '' : $this->parseNativeCallArgs(
                         $expr->args,
                         $nativeFunc,
                         deferTrailingDefaults: true,
-                    ) . ')';
+                    );
+                    return $call . '(' . $this->nativeResultArguments($expr, $nativeFunctionDef, $args) . ')';
                 }
                 $call = $this->getNativeObjectMemberReceiver($object)
                     . $this->getNativeObjectMethodCppName($methodName);
-                return $call . '('
-                    . $this->parseNativeCallArgs(
-                        $expr->args,
-                        $nativeFunc,
-                        materializeTrailingDefaults: true,
-                    ) . ')';
+                $args = $this->parseNativeCallArgs($expr->args, $nativeFunc, materializeTrailingDefaults: true);
+                $call .= '(' . $this->nativeResultArguments($expr, $nativeFunctionDef, $args) . ')';
+                return $this->checkNativeStubResult(
+                    $nativeFunctionDef,
+                    $this->externalNativeCall($declaringClass, $call, $methodName),
+                );
             }
             // Method calls are allowed on references: use a native call when class info is available, otherwise a dynamic call
             if (!$this->checkArgType($type, Type::OBJECT) and $type !== Type::REF) {
@@ -1076,6 +1246,21 @@ trait MethodCallTrait
             $methodPtr = $method;
         }
 
+        if ($resolvedMethodPtr && !$requiresDynamicScope && !$this->debug && !$this->isWasiTarget() && !$this->isNanoMode()
+            && $expr->var instanceof Expr\Variable && $this->isPureCompositionValue($expr->var, Type::OBJECT)) {
+            $builtin = strtolower(ltrim($class, '\\'));
+            $operation = strtolower($funcName);
+            $linkedList = in_array($builtin, ['splstack', 'splqueue', 'spldoublylinkedlist'], true);
+            if ($linkedList && !$expr->args && in_array($operation, ['isempty', 'count'], true)) {
+                return 'php::linkedListSize<' . $this->escapeBool($operation === 'isempty') . '>(' . $object
+                    . ', ' . $this->getLocalClassEntryPtr($class) . ', ' . $this->loopMethodPtr($class, $funcName) . ')';
+            }
+            $input = $this->internalMethodArgs($expr, $linkedList ? 'list' : $builtin, $operation);
+            if ($input !== null) {
+                return 'php::callBuiltinMethod(' . $object . ', ' . $this->getLocalClassEntryPtr($class)
+                    . ', ' . $this->loopMethodPtr($class, $funcName) . ', ' . $input . ')';
+            }
+        }
         if (empty($expr->args)) {
             if ($closureInvoke) {
                 return 'typephp_call_closure(' . $object . ')';
@@ -1090,7 +1275,21 @@ trait MethodCallTrait
                 return 'php::callScoped(' . $object . ', ' . $method . ', ' . $this->getCallableScopeExpr() . ')';
             }
             if (!$resolvedMethodPtr) {
+                if (isset($this->context->weakReferenceLocals[$object]) && strcasecmp($funcName, 'get') === 0) {
+                    $fallback = $this->genVirtualCall($expr, $object, $class, $funcName, $methodPtr);
+                    return '(' . $object . '.isObject() && ' . $object . '.ce() == zend_ce_weakref'
+                        . ' ? php::getWeakReference(' . $this->loopMethodPtr('WeakReference', 'get')
+                        . ', ' . $object . ') : ' . $fallback . ')';
+                }
                 return $this->genVirtualCall($expr, $object, $class, $funcName, $methodPtr);
+            }
+            if (!$this->debug && !$this->isWasiTarget() && !$this->isNanoMode()
+                && $expr->var instanceof Expr\Variable && is_string($expr->var->name)
+                && $this->isPureCompositionValue($expr->var, Type::OBJECT)
+                && in_array(strtolower(ltrim($class, '\\') . '::' . $funcName),
+                    ['reflectionclass::getattributes', 'reflectionclass::newinstance',
+                        'exception::getmessage', 'error::getmessage'], true)) {
+                return 'php::callBuiltinMethod(' . $object . ', ' . $this->loopMethodPtr($class, $funcName) . ')';
             }
             return $object . '.call(' . $methodPtr . ')';
         }
@@ -1179,7 +1378,7 @@ trait MethodCallTrait
     /** @return array<string, string> Exact receiver class => native method symbol. */
     private function guardedMethodTargets(string $class, string $method, array $args): array
     {
-        if ($method === '' || str_starts_with($method, '__')) {
+        if ($method === '' || (str_starts_with($method, '__') && $method !== '__invoke')) {
             return [];
         }
         foreach ($args as $arg) {
@@ -1255,6 +1454,11 @@ trait MethodCallTrait
             return $fallback . ($callArgs === '' ? '' : ', ' . $callArgs) . ')';
         }
 
+        return $this->emitGuardedCall($object, $targets, $fallback, $callArgs);
+    }
+
+    private function emitGuardedCall(string $object, array $targets, string $fallback, string $callArgs): string
+    {
         $list = $callArgs === '' ? '' : $this->genTmpVarName();
         $receiver = $this->genTmpVarName();
         $code = '[&](' . ($list === '' ? '' : 'auto &&' . $list) . ') -> php::Var { ';
@@ -1449,10 +1653,132 @@ trait MethodCallTrait
             . implode(' ', $after) . ' return ' . $result . '; }()';
     }
 
+    /** Exact internal receivers only. All arguments must be independent of evaluation order. */
+    private function internalMethodArgs(Expr\MethodCall $call, string $class, string $method): ?string
+    {
+        $arity = match ($class . '::' . $method) {
+            'list::pop', 'list::dequeue', 'list::shift', 'list::top', 'list::bottom',
+            'splminheap::top', 'splmaxheap::top', 'splpriorityqueue::top',
+            'arrayiterator::current', 'arrayiterator::key', 'arrayiterator::valid',
+            'reflectionfunction::getnumberofparameters', 'reflectionmethod::getnumberofparameters' => 0,
+            'list::push', 'list::unshift', 'list::enqueue', 'splminheap::insert', 'splmaxheap::insert',
+            'reflectionproperty::getvalue', 'reflectionmethod::invoke' => 1,
+            'splpriorityqueue::insert', 'reflectionproperty::setvalue' => 2,
+            default => null,
+        };
+        if ($arity !== count($call->args)) {
+            return null;
+        }
+        if ($arity === 0) {
+            return 'php::BuiltinArgs<0>{}';
+        }
+        foreach ($call->args as $arg) {
+            if (!$arg instanceof Node\Arg || $arg->name || $arg->unpack || $arg->byRef
+                || $this->context->getMaterializedExpression($arg->value) !== null
+                || !($this->isPureCompositionValue($arg->value, Type::STR)
+                    || ($arg->value instanceof Expr\Variable && $this->isPureCompositionValue($arg->value, Type::OBJECT)
+                        && !$this->isNativeObjectVar($this->parseIdentifier($arg->value)))
+                    || ($this->usesNativeScalarStorage(Type::INT) && $this->isPureNativeIntegerExpression($arg->value)))) {
+                return null;
+            }
+        }
+        $args = [];
+        foreach ($call->args as $arg) {
+            $args[] = $this->parseExprAsValue($arg->value);
+        }
+        return 'php::BuiltinArgs{{}, php::VarList{' . implode(', ', $args) . '}}';
+    }
+
+    private function loopMethodPtr(string $class, string $method): string
+    {
+        $target = $this->getMethodPtr($class, $method);
+        $slot = $this->localLoopCallCache('zend_function *');
+        return $slot === null ? $target : "({$slot} ? {$slot} : ({$slot} = {$target}))";
+    }
+
+    /** Preserve Zend argument coercion for any non-exact backing type. */
+    private function directEnumFrom(Expr\StaticCall $call, string $class, bool $nullable = false): ?string
+    {
+        if ($this->debug || $this->isWasiTarget() || $this->isNativeEnum($class) || !$call->name instanceof Node\Identifier
+            || strcasecmp($call->name->name, $nullable ? 'tryFrom' : 'from') !== 0 || count($call->args) !== 1
+            || !($arg = $call->args[0]) instanceof Node\Arg || $arg->name || $arg->unpack || $arg->byRef
+            || !$this->hasClass($class) || !($enum = $this->getClass($class))->enum || !$enum->enumBackingType) {
+            return null;
+        }
+        $string = $enum->enumBackingType === 'string';
+        if ((!$arg->value instanceof Expr\Variable && !$arg->value instanceof Node\Scalar\Int_
+                && !$arg->value instanceof Node\Scalar\String_)
+            || (!$string && !$this->usesNativeScalarStorage(Type::INT))
+            || !$this->isPureCompositionValue($arg->value, $string ? Type::STR : Type::INT)
+            || $this->context->getMaterializedExpression($arg->value) !== null) {
+            return null;
+        }
+        $value = $this->parseExprAsValue($arg->value);
+        $call->setAttribute(self::ATTR_LOWERED_TYPE, Type::OBJECT);
+        return 'typephp_enum_from' . ($nullable ? '<true>' : '') . '('
+            . $this->getLocalClassEntryPtr($class) . ', ' . $value . ')';
+    }
+
+    /**
+     * Keep the actual called class for overrides and late static binding.
+     * @param list<string> $classes
+     */
+    private function directInstanceStaticCall(Expr\StaticCall $expr, string $receiver, array $classes): ?string
+    {
+        if ($this->debug || $expr->args || $this->isWasiTarget()
+            || $this->context->getMaterializedExpression($expr->class) !== null) {
+            return null;
+        }
+        $name = $this->parseIdentifier($expr->name);
+        $calls = [];
+        foreach (array_unique($classes) as $class) {
+            if (!$this->hasClass($class) || $this->isNativeObjectClass($class)) {
+                return null;
+            }
+            $definition = $this->getClass($class);
+            while (!$definition->hasMethod($name)) {
+                if (!$definition->extends || !$this->hasClass($definition->extends)) {
+                    return null;
+                }
+                $definition = $this->getClass($definition->extends);
+            }
+            $method = $definition->getMethod($name);
+            $fn = $method->functionDef;
+            if (!($method->flags & Modifiers::STATIC) || !($method->flags & Modifiers::PUBLIC)
+                || ($method->flags & Modifiers::ABSTRACT) || !$fn || $fn->argInfoList || $fn->returnsByRef
+                || $fn->generator || $fn->hasMultiReturn() || $this->functionRequiresNativeAbi($fn)
+                || !in_array($fn->returnType, [Type::INT, Type::BOOL, Type::STR, Type::FLOAT, Type::VAR], true)) {
+                return null;
+            }
+            $native = $this->getNativeMethod($expr, $class, $name);
+            if (!$native || !$this->hasFunction($native)) {
+                return null;
+            }
+            $calls[$class] = $native;
+        }
+        if (!$calls) {
+            return null;
+        }
+        $call = 'php::callStaticMethod(' . $receiver . ', ' . $this->getLiteralString($name) . ')';
+        foreach ($calls as $class => $native) {
+            $this->recordSymbolUse($this->file, $this->getNativeFunctionDependencySymbol($native));
+            $direct = self::PREFIX . $native . '(' . $this->getCeWrapper($class) . ')';
+            $call = '(EXPECTED(' . $receiver . '.isObject() && ' . $receiver . '.ce() == '
+                . $this->getLocalClassEntryPtr($class) . ') ? php::Var(' . $direct . ') : ' . $call . ')';
+        }
+        return $call;
+    }
+
     protected function parseStaticCall(Expr\StaticCall $expr): string
     {
+        if (\TypePhp\Transform\ThreadValidationVisitor::isFactory($expr)) {
+            return $this->genThreadCall($expr);
+        }
+        if (($enum = $this->nativeEnumTarget($expr->class)) !== '') {
+            return $this->parseNativeEnumCall($expr, $enum);
+        }
         if ($expr->getAttribute('typephpAsync') === 'async') {
-            $this->validateAsyncArguments($expr);
+            $expr = $this->prepareAsyncCall($expr);
         }
         $this->validateImmutableCall($expr);
         $parentPropertyHookCall = $this->parseParentPropertyHookCall($expr);
@@ -1531,10 +1857,22 @@ trait MethodCallTrait
                 && isset($this->context->exactObjects[$class])
                 && $this->isIdExpr($expr->name)
             ) {
-                $class = $this->context->exactObjects[$class];
+                $exact = $this->context->exactObjects[$class];
+                if ($this->getVarType($class) === Type::OBJECT
+                    && ($direct = $this->directInstanceStaticCall($expr, $class, [$exact])) !== null) {
+                    return $direct;
+                }
+                $class = $exact;
                 goto _do_call;
             }
             $classTarget = $this->materializeDynamicStaticCallTarget($expr->class);
+            if (!$this->methodDef && $this->isVarExpr($expr->class) && $this->isIdExpr($expr->name)
+                && isset($this->context->objectAlternatives[$class])
+                && ($direct = $this->directInstanceStaticCall(
+                    $expr, $classTarget, $this->context->objectAlternatives[$class],
+                )) !== null) {
+                return $direct;
+            }
             $staticCallTarget = $classTarget;
             $staticCallMethod = $this->methodNameToStr($expr->name, literal: true);
             $fn = 'php::concat({(' . $classTarget . '.isObject() ? php::fn::get_class(' . $classTarget
@@ -1556,9 +1894,12 @@ trait MethodCallTrait
                 $directStaticCall = true;
             }
         } elseif ($this->isVarExpr($expr->name)) {
+            $resolvedClass = $class === 'self' ? $this->getFullClassName() : $this->getNamespacedClassName($class);
+            if ($this->isNativePointerClass($resolvedClass)) {
+                $this->fatalError($expr, 'Dynamic method names are not supported for Native classes');
+            }
             $staticCallMethod = $this->methodNameToStr($expr->name, literal: true);
             if ($class !== 'self') {
-                $resolvedClass = $this->getNamespacedClassName($class);
                 $staticCallTarget = $this->getLocalClassEntryPtr($resolvedClass);
             }
             $fn = 'php::concat({' . $this->identifierToStr($expr->class) . ', "::", ' . $staticCallMethod . '})';
@@ -1583,7 +1924,31 @@ trait MethodCallTrait
             }
 
             _do_call:
+            if ($this->isNativePointerClass($class)) {
+                return $this->parseNativeScopedCall($expr, $class, $self);
+            }
             $method = $this->parseIdentifier($expr->name);
+            if ($canUseDirectCallScope && !$this->debug && !$this->isWasiTarget() && !$this->isNanoMode()
+                && strcasecmp(ltrim($class, '\\'), 'WeakReference') === 0 && strcasecmp($method, 'create') === 0
+                && count($expr->args) === 1 && ($arg = $expr->args[0]) instanceof Node\Arg
+                && !$arg->name && !$arg->unpack && !$arg->byRef && $arg->value instanceof Expr\Variable
+                && $this->isPureCompositionValue($arg->value, Type::OBJECT)
+                && !$this->isNativeObjectVar($this->parseIdentifier($arg->value))) {
+                $expr->setAttribute('weakReferenceFactory', true);
+                return 'php::createWeakReference(' . $this->loopMethodPtr('WeakReference', 'create')
+                    . ', ' . $this->parseExprAsValue($arg->value) . ')';
+            }
+            if ($canUseDirectCallScope && ($direct = $this->directEnumFrom($expr, $class, strcasecmp($method, 'tryFrom') === 0)) !== null) {
+                return $direct;
+            }
+            if ($canUseDirectCallScope && !$this->classDef && !$this->debug && !$this->isWasiTarget()
+                && strcasecmp(ltrim($class, '\\'), 'Closure') === 0 && strcasecmp($method, 'fromCallable') === 0
+                && count($expr->args) === 1 && ($arg = $expr->args[0]) instanceof Node\Arg
+                && !$arg->name && !$arg->unpack && !$arg->byRef && $arg->value instanceof Node\Scalar\String_
+                && ($target = $this->literalIntegerLeaf($arg->value->value)) !== null) {
+                $expr->setAttribute('literalClosureTarget', $target);
+                return 'typephp_function_closure(' . $this->getFuncPtr($this->getFunction($target)->getNamespacedName()) . ')';
+            }
             $rtFunc = $method;
             $rtClass = $class;
             if ($this->debug) {

@@ -33,12 +33,29 @@ function main(): void
 ## 初始化与转换
 
 - `std::list<int>()` 创建空数组。`std::list<int>([7, 9])` 和 `std::dict<string, int>(['a' => 1])` 在编译期逐项检查字面量。类型实参必填。
-- `std::list<int>($raw)` 与 `$raw->toStdList(Type::Int)` 等价。`std::dict<string, int>($raw)` 与 `$raw->toStdDict(Type::Str, Type::Int)` 等价。来源表达式只求值一次。可以直接在下标后调用，如 `$input['ids']->toStdList(Type::Int)`。
+- `std::list<int>($raw)` 与 `$raw->toStdList<int>()` 等价。`std::dict<string, int>($raw)` 与 `$raw->toStdDict<string, int>()` 等价。来源表达式只求值一次。可以直接在下标后调用，如 `$input['ids']->toStdList<int>()`。
 - 同一契约的来源直接赋值，保留写时复制。普通数组按实际键和值逐项校验，时间复杂度为 O(n)。其他受支持的来源先转成数组。建议只在数据进入强类型边界时转换一次。
-- 不匹配时抛出 `TypeError`，不会转换单个值或改写来源。`std::list<User>($raw)` 要求每个值都是 `User` 的实例，等价的方法参数是 `User::class`。Native Object 不能存入 Zend Array。
+- 浮点元素允许接收整数，转换后的值为 `float`，原数组保持不变。其他类型不匹配时抛出 `TypeError`。`std::list<User>($raw)` 要求每个值都是 `User` 的实例，等价的写法是 `$raw->toStdList<User>()`。Native Object 不能存入 Zend Array。
 - PHP 将普通数组中的 `'123'` 键规范化为整数。这样的数组无法通过字符串键字典的严格校验。已声明的字符串键字典在遍历时将数字键还原为字符串。
 
 ## 写入和传递
+
+普通数组中的引用元素会按转换时的值复制。之后修改外部变量不会改变 List 或 Dict 中的元素。对象仍然指向同一个实例。没有引用元素时，数组继续使用写时复制。
+
+List 和 Dict 也支持 `count()`、`isEmpty()`、`keyExists()`、`contains()`、`getOrDefault()` 和 `copy()`。详见[查询和复制容器](STD_CONTAINERS.md#查询和复制容器)。
+
+单参数 `contains($value)` 会检查元素类型并严格比较。List 和 Dict 还保留 PHP 数组的 `contains($value, $strict)`，对应 `in_array($value, $array, $strict)`。传 `false` 时使用宽松比较。C++ 容器只接受单参数形式。
+
+这六种容器方法使用位置参数。下例中 `$ids` 的元素为整数，双参数形式允许显式选择比较规则。
+
+```php
+$ids = std::list<int>([1, 2]);
+var_dump($ids->contains(1));          // true
+var_dump($ids->contains('1', false)); // true
+var_dump($ids->contains('1', true));  // false
+```
+
+用 `$list->clear()` 或 `$dict->clear()` 清空数据。不能用 `unset($list)` 删除容器变量。写入 `foreach ($rows as $list[])` 时，每个值都必须符合元素类型。写入指定下标时还会检查键。已知类型不匹配会导致编译错误，动态键或值不匹配会抛出 `TypeError`。
 
 静态键和值须匹配声明。动态键在运行时严格检查。`any` 值允许动态类型。局部变量的复制和引用赋值传递相同契约。按引用调用要求双方的泛型类型完全一致。
 

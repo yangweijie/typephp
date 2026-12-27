@@ -6,9 +6,33 @@
  * @contact  service@swoole.com
  */
 
-#[Attribute(Attribute::TARGET_CLASS)]
+#[Attribute(Attribute::TARGET_CLASS | Attribute::TARGET_FUNCTION)]
 final readonly class Native
 {
+}
+
+#[Attribute(Attribute::TARGET_CLASS)]
+final class CxxInclude
+{
+    public function __construct(public array $headers)
+    {
+    }
+}
+
+#[Attribute(Attribute::TARGET_CLASS)]
+final class CxxExtends
+{
+    public function __construct(public string $base)
+    {
+    }
+}
+
+#[Attribute(Attribute::TARGET_PROPERTY)]
+final class CxxType
+{
+    public function __construct(public string $type)
+    {
+    }
 }
 
 #[Attribute(Attribute::TARGET_CLASS)]
@@ -116,7 +140,7 @@ final readonly class Constructor
 }
 
 /**
- * Public compile-time type symbols shared by MethodsFor providers and std containers.
+ * Public type symbols for compile-time attributes such as MethodsFor.
  * This root class is deliberately distinct from the compiler-internal TypePhp\Type.
  */
 final class Type

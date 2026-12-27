@@ -23,34 +23,32 @@ final class PolymorphicClassDispatchTest extends BaseTest
             $code,
         );
 
-        // Polymorphic get_class() must NOT fold or blindly invoke unchecked C++ helper;
-        // it must use runtime php::call to enforce PHP argument semantics (TypeError on null),
-        // then restore the fixed string representation declared by get_class().
+        // Polymorphic get_class() must still invoke the Zend handler for argument
+        // validation (TypeError on null) and capture its declared string result.
         $persistentFunctions = (new \ReflectionProperty($compiler, 'persistentFuncMap'))->getValue($compiler);
         $literalStrings = (new \ReflectionProperty($compiler, 'literalStrings'))->getValue($compiler);
         self::assertArrayHasKey('get_class', $persistentFunctions);
         self::assertArrayHasKey('get_class', $literalStrings);
         self::assertMatchesRegularExpression(
             sprintf(
-                '/php_getpolymorphicclass\(\) \{.*?tmp_var_\d+ = \(php::toString\(php::call\(get_persistent_func'
-                    . '\(PersistentFuncId\{%d\}, get_str\(%d\)\), php::VarList\{animal\}\)\)\);/s',
+                '/php_getpolymorphicclass\(\) \{.*?tmp_var_\d+ = \(php::callString\(get_persistent_func'
+                    . '\(PersistentFuncId\{%d\}, get_str\(%d\)\), php::BuiltinArgs\{\{\}, php::VarList\{animal\}\}\)\);/s',
                 $persistentFunctions['get_class'],
                 $literalStrings['get_class'],
             ),
             $code,
         );
 
-        // Exact new object definition static call devirtualizes to cached call
-        self::assertMatchesRegularExpression(
-            '/php_callexactstatic\(\) \{.*?typephp_call_cached\(get_str\(\d+\)/s',
-            $code,
-        );
+        // Call the override directly only while the receiver still has the expected class.
+        self::assertSame(1, preg_match('/php_callexactstatic\(\) \{(.*?)\n\}/s', $code, $exact));
+        self::assertStringContainsString('dog.isObject() && dog.ce() == ', $exact[1]);
+        self::assertStringContainsString('? php::Var(php_doganimal__identify(', $exact[1]);
+        self::assertStringContainsString(': php::callStaticMethod(dog, ', $exact[1]);
 
         // Polymorphic static call from global function dispatches dynamically via callStaticMethod
-        self::assertMatchesRegularExpression(
-            '/php_callpolymorphicstatic\(\) \{.*?php::callStaticMethod\([^)]+\)/s',
-            $code,
-        );
+        self::assertSame(1, preg_match('/php_callpolymorphicstatic\(\) \{(.*?)\n\}/s', $code, $polymorphic));
+        self::assertStringContainsString('php::callStaticMethod(', $polymorphic[1]);
+        self::assertStringNotContainsString('php_doganimal__identify(', $polymorphic[1]);
 
         // Polymorphic static call from within a class method preserves lexical callable scope
         self::assertMatchesRegularExpression(

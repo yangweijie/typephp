@@ -11,12 +11,14 @@ This directory contains compiler implementation, compatibility, build-mode, and 
 - [Compiler CLI](COMPILER_CLI.md): current CLI arguments and project configuration.
 - [Compilation Modes](COMPILATION_MODES.md): binary, extension, library modes.
 - [Quick Start](QUICKSTART.md): the minimal compile flow.
+- [tpi Installer Guide](TPI_INSTALLER.md): build and install PHP, PHPX, Swoole, phpy, and `tpc` from source.
 - [Embedding PHP Dependencies in an Executable](EMBEDDED_FILES.md): release setup, Composer autoload, build requirements, and caching for `embedded-files`.
 - [Compile-time Functions](COMPILE_TIME_FUNCTIONS.md): `std::any()`, `std::ref()`, `std::expected()`, `std::unexpected()`, and keyword methods.
 - [Native Types](NATIVE_TYPES.md), [High-Precision Types](HIGH_PRECISION_TYPES.md), [Std Containers](STD_CONTAINERS.md).
 - [Three Object Storage and Passing Models](OBJECT_STORAGE_AND_PASSING_MODELS.md): the responsibilities, ABI, and non-substitutable boundaries of Zend Object, PHPX Box, and Native Class Object.
 - [Universal and Extension Methods](UNIVERSAL_METHODS.md), [Generator](YIELD_GENERATOR.md).
 - [`#[Immutable]` compile-time read-only contract](IMMUTABLE.md): methods, parameters, aliases, call boundaries, and dynamic escape rules.
+- [Built-in generics](GENERICS.md) covers storage, declaration sites, conversion and callback boundaries.
 - [Typed PHP arrays](TYPED_ARRAYS.md)
 - [Class Inheritance](CLASS_INHERITANCE.md), [Mixed C++/PHP](MIXED_CPP_PHP.md).
 
@@ -24,7 +26,7 @@ This directory contains compiler implementation, compatibility, build-mode, and 
 
 - [Generic container types and storage](TYPE_ANNOTATIONS.md)
 - [Runtime initialization of ordinary Std Containers](STD_CONTAINER_INITIALIZATION.md)
-- [Generic callback signatures](STD_FUNC_DESIGN.md)
+- [Strongly typed functions and closures](STD_FUNC_DESIGN.md)
 - [Backend-Neutral IR](BACKEND_NEUTRAL_IR.md)
 - [TypePHP WASM Technical Plan and Implementation Plan](TYPEPHP_WASM_IMPLEMENTATION_PLAN.md)
 - [Building TypePHP WASI Programs](WASI_BUILD.md)
@@ -35,6 +37,7 @@ This directory contains compiler implementation, compatibility, build-mode, and 
 - [C++ Namespaces, Prefixes, and Symbol ABI](CPP_SYMBOL_NAMING.md): responsibility boundaries and conflict rules for `typephp_`, `php::`, `typephp_<project>`, and user callables `php_`.
 - [Zend Object Creation and Property Default Value Initialization](OBJECT_CREATION.md): the `gen_stub.php` default property table, trigger conditions for custom `create_object`, execution flow, and performance boundaries.
 - [Native Class Object Design](NATIVE_CLASS_OBJECT.md) and [Implementation Acceptance Matrix](NATIVE_CLASS_IMPLEMENTATION_AUDIT.md).
+- [C++ Native Class Fields Design](CXX_NATIVE_CLASS.md): `#[CxxInclude]` / `#[CxxType]` opaque fields, constant defaults, and `.stub.php` + `.cpp` split (design draft).
 - [PHP 8.4 Property Hook Integration Design](PROPERTY_HOOKS.md): compile-time lowering, Zend Hook metadata, object introspection, and PHPX ABI boundaries.
 - [Interface Property Hook Implementation Plan](INTERFACE_PROPERTY_HOOKS.md): interface property contracts, compile-time variance checks, and PHP 8.4 abstract Hook metadata.
 - [Build Speed Research](AOT_BUILD_SPEED_RESEARCH.md)

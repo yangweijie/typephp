@@ -13,10 +13,13 @@ use PhpParser\Node\Expr;
 use SplObjectStorage;
 use TypePhp\Analysis\LocalStringFacts;
 use TypePhp\Analysis\SsaBuilder;
+use TypePhp\Analysis\StacklessGeneratorPlan;
 use TypePhp\Type;
 
 class FunctionContext
 {
+    public ?StacklessGeneratorPlan $stacklessGenerator = null;
+
     /** SSA builder for the current function. Built once per function, discarded with the context. */
     public ?SsaBuilder $ssaBuilder = null;
 
@@ -60,9 +63,15 @@ class FunctionContext
      * Native Object locals whose allocation is proven not to escape this
      * function and is therefore backed by a NativeStackSlot instead of Wren.
      *
-     * @var array<string, array{class: string, slot: string, allocationId: int}>
+     * @var array<string, array{class: string, slot: string, allocationId: int, repeated: bool}>
      */
     public array $nativeStackPromotions = [];
+
+    /** @var array<int, string> Temporary new-expression receiver sites charged to the stack budget. */
+    public array $nativeTemporaryReceivers = [];
+
+    /** @var array<string, true> Local aliases and temporary pointers into block-scoped stack slots. */
+    public array $nativeStackAliases = [];
 
     /**
      * Declared object constraints that are not used for native-call dispatch.
@@ -93,7 +102,7 @@ class FunctionContext
      * plans only. Keep them after lowering so repeated parses of the same AST
      * still select the local lambda path; emitted bindings are tracked below.
      *
-     * @var array<string, array{assignment: \PhpParser\Node\Expr\Assign, closure: \PhpParser\Node\Expr\Closure|\PhpParser\Node\Expr\ArrowFunction, calls: int}>
+     * @var array<string, array{assignment: Expr\Assign, closure: Expr\Closure|Expr\ArrowFunction|Expr\FuncCall|Expr\StaticCall, calls: int}>
      */
     private array $localClosureCandidates = [];
     /** @var array<string, array{type: string, class: string}> Result contracts of emitted C++ lambdas. */
@@ -127,6 +136,16 @@ class FunctionContext
     private array $classEntryPtrs = [];
     /** @var array<string, string> Per-invocation cache variables for calls inside loops. */
     public array $localCallCaches = [];
+    /** @var array<string, string> Immutable literal lookup => local string pointer. */
+    public array $loopLiteralKeys = [];
+    /** @var array<string, string> Persistent property offset expression => local offset. */
+    public array $loopPropertyOffsets = [];
+    /** @var array<string, list<string>> Dispatch hints only, never static proofs. */
+    public array $objectAlternatives = [];
+    /** @var array<string, list<string>> Possible callable names, checked again at invocation. */
+    public array $stringAlternatives = [];
+    /** @var array<string, true> Hints only. Always guard the runtime class. */
+    public array $weakReferenceLocals = [];
     /** Reusable php::CallableScope local, created only when this function performs scoped calls. */
     private ?string $callableScopeVar = null;
     /** This function reads the late-static-bound class entry. */
@@ -139,6 +158,14 @@ class FunctionContext
     public array $arguments = [];
     /** @var array<string, array{params: list<string>, result: string}> */
     public array $callbackSignatures = [];
+    public array $functionStatements = [];
+    /** @var array<string, \TypePhp\Analysis\NativeCallbackInitialization> */
+    public array $callbackInitialization = [];
+    public string $nativeCallbackReturnClass = '';
+    /** Locals first declared in a sibling arm are still unbound in this arm. */
+    public array $unboundBranchLocals = [];
+    /** @var array<string, array{params: list<string>, writes: int}> Reference positions only, never a std::func type. */
+    public array $callbackReferenceLayouts = [];
     /** @var array<string, true> Bindings protected by #[Immutable]. */
     public array $immutableVars = [];
     /** @var array<string, true> Immutable bindings which may contain object identity. */
@@ -152,6 +179,7 @@ class FunctionContext
     /** True when the innermost enclosing breakable construct is a switch, not a loop. */
     public bool $breakableIsSwitch = false;
     public bool $inClosure = false;
+    public bool $inThreadEntry = false;
 
     /** Lexical PHP closure name; null for named functions, including generated callbacks. */
     public ?string $closureMagicName = null;
@@ -201,12 +229,19 @@ class FunctionContext
         $this->staticVars = [];
         $this->arguments = [];
         $this->callbackSignatures = [];
+        $this->functionStatements = [];
+        $this->callbackInitialization = [];
+        $this->nativeCallbackReturnClass = '';
+        $this->unboundBranchLocals = [];
+        $this->callbackReferenceLayouts = [];
         $this->immutableVars = [];
         $this->immutableObjectVars = [];
         $this->objects = [];
         $this->nativeObjects = [];
         $this->nonNullNativeObjects = [];
         $this->nativeStackPromotions = [];
+        $this->nativeTemporaryReceivers = [];
+        $this->nativeStackAliases = [];
         $this->declaredObjects = [];
         $this->stdStorage = [];
         $this->stdContainerIterationDepths = [];
@@ -220,6 +255,11 @@ class FunctionContext
         $this->ceWrappers = [];
         $this->classEntryPtrs = [];
         $this->localCallCaches = [];
+        $this->loopLiteralKeys = [];
+        $this->loopPropertyOffsets = [];
+        $this->objectAlternatives = [];
+        $this->stringAlternatives = [];
+        $this->weakReferenceLocals = [];
         $this->callableScopeVar = null;
         $this->needsCalledCe = false;
         $this->needsCalledClass = false;
@@ -229,6 +269,7 @@ class FunctionContext
         $this->inLoop = false;
         $this->inContinuableLoop = false;
         $this->inClosure = false;
+        $this->inThreadEntry = false;
         $this->closureMagicName = null;
         $this->closureReturnTypeCheck = null;
         $this->closureReturnTypeStr = '';
@@ -363,7 +404,7 @@ class FunctionContext
      * Install analysis plans before body lowering begins. Keys are PHP source
      * names, whereas emitted bindings use the caller's escaped C++ names.
      *
-     * @param array<string, array{assignment: Expr\Assign, closure: Expr\Closure|Expr\ArrowFunction, calls: int}> $candidates
+     * @param array<string, array{assignment: Expr\Assign, closure: Expr\Closure|Expr\ArrowFunction|Expr\FuncCall|Expr\StaticCall, calls: int}> $candidates
      */
     public function setLocalClosureCandidates(array $candidates): void
     {
@@ -380,7 +421,14 @@ class FunctionContext
             return null;
         }
         $candidate = $this->localClosureCandidates[$assignment->var->name] ?? null;
-        return $candidate !== null && $candidate['assignment'] === $assignment ? $candidate : null;
+        return $candidate !== null && $candidate['assignment'] === $assignment
+            && !$candidate['closure'] instanceof Expr\CallLike ? $candidate : null;
+    }
+
+    public function localFunctionReference(string $name): ?Expr\CallLike
+    {
+        $target = $this->localClosureCandidates[$name]['closure'] ?? null;
+        return $target instanceof Expr\CallLike ? $target : null;
     }
 
     /** Commit storage only after the matched candidate has lowered successfully. */
@@ -400,6 +448,13 @@ class FunctionContext
     public function isNativeLocalClosure(string $name): bool
     {
         return isset($this->nativeLocalClosures[$name]);
+    }
+
+    public function registerRecursiveClosureParameter(string $name, array $result): void
+    {
+        $this->arguments[$name] = Type::OBJECT;
+        $this->addLocalVar($name, Type::OBJECT);
+        $this->nativeLocalClosures[$name] = $result;
     }
 
     /** @return array{type: string, class: string} */
@@ -585,9 +640,9 @@ class FunctionContext
     }
 
     /** Track aliases for foreach without allocating a local or duplicating the request root. */
-    public function registerStaticStdStorage(string $key, array $info, string $accessor): void
+    public function registerStdAccessor(string $key, array $info, string $accessor): void
     {
-        $info['staticAccessor'] = $accessor;
+        $info['accessor'] = $accessor;
         $this->stdStorage[$key] = $info;
     }
 
@@ -885,6 +940,8 @@ class FunctionContext
         $this->typedRefAliases = [];
         $this->typedRefBridgeScopes = [];
         $this->nativeStackPromotions = [];
+        $this->nativeTemporaryReceivers = [];
+        $this->nativeStackAliases = [];
         $this->statements->clear();
         $this->materializedExpressions = new SplObjectStorage();
         $this->objectProps = [];
@@ -892,6 +949,11 @@ class FunctionContext
         $this->staticPropRefs = [];
         $this->classEntryPtrs = [];
         $this->localCallCaches = [];
+        $this->loopLiteralKeys = [];
+        $this->loopPropertyOffsets = [];
+        $this->objectAlternatives = [];
+        $this->stringAlternatives = [];
+        $this->weakReferenceLocals = [];
         $this->needsCalledCe = false;
         $this->needsCalledClass = false;
         $this->scopeLayouts = [];

@@ -17,6 +17,9 @@ trait DefaultArgumentGenerator
 {
     protected function getDefaultArgumentType(ArgInfo $argInfo): string
     {
+        if ($this->isNativeEnum($class = $argInfo->declaredClass ?: $argInfo->class)) {
+            return $this->nativeEnumType($class);
+        }
         $type = $argInfo->type;
         if ($type === Type::STREAM || $type === Type::BOX) {
             return Type::VAR;
@@ -70,6 +73,9 @@ trait DefaultArgumentGenerator
             if ($this->isImportedFunction($func)) {
                 continue;
             }
+            // A literal default needs no source header, so the definition
+            // cannot rely on the declaration to supply library visibility.
+            $prefix = $this->isBuildModeLib() && $func->exported ? 'TYPEPHP_SYMBOL_EXPORT ' : '';
             foreach ($func->argInfoList as $argumentIndex => $argInfo) {
                 if (!$this->shouldGenerateDefaultArgumentHelper($argInfo)) {
                     continue;
@@ -77,7 +83,7 @@ trait DefaultArgumentGenerator
 
                 $type = $this->getDefaultArgumentHelperType($argInfo);
                 $helper = $this->getDefaultArgumentHelperName($nativeName, $argumentIndex);
-                $code .= $type . ' ' . $helper . "() {\n";
+                $code .= $prefix . $type . ' ' . $helper . "() {\n";
 
                 $plan = $argInfo->arrayInitPlan;
                 if ($plan && $plan->requiresRuntimeInit()) {
@@ -104,6 +110,10 @@ trait DefaultArgumentGenerator
     private function convertDefaultArgumentValue(string $type, ArgInfo $argInfo): string
     {
         $value = $argInfo->default;
+        if ($this->isNativeEnum($class = $argInfo->declaredClass ?: $argInfo->class)) {
+            return $argInfo->defaultExpr && $this->isNullExpr($argInfo->defaultExpr)
+                ? $this->nativeNull($class) : $value;
+        }
         if ($type === Type::OBJECT && $argInfo->nullable
             && $argInfo->defaultExpr !== null && $this->isNullExpr($argInfo->defaultExpr)) {
             return 'php::Object{}';

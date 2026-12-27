@@ -8,7 +8,9 @@ use TypePhp\CompilerTest;
 use TypePhp\Exception\SyntaxError;
 use TypePhp\Exception\TestError;
 use TypePhp\Generator\LibraryImportStubGenerator;
+use TypePhp\Syntax\GenericLowering;
 use TypePhp\Syntax\Node\GenericCall;
+use TypePhp\Syntax\Node\GenericConversion;
 use TypePhp\Syntax\Node\GenericType;
 use TypePhp\Syntax\ParserFactory;
 
@@ -27,6 +29,7 @@ $grid = \std::array<int, [3, 4]>();
 $s = (string) $n;
 $b = std::map < 3 && CONST_A > 1;
 $c = 1 << 2 >> 1;
+function change(std::func<(int &, string, bool&): int> $fn): void {}
 PHP;
             $ast = $parser->parse($source);
             $signature = $ast[0]->params[0]->type;
@@ -41,6 +44,126 @@ PHP;
             self::assertInstanceOf(Expr\Cast\String_::class, $ast[2]->expr->expr);
             self::assertInstanceOf(Expr\BinaryOp\BooleanAnd::class, $ast[3]->expr->expr);
             self::assertInstanceOf(Expr\BinaryOp\ShiftRight::class, $ast[4]->expr->expr);
+            $params = $ast[5]->params[0]->type->arguments;
+            self::assertSame([true, false, true], array_map(
+                static fn($type) => $type->getAttribute('byRef', false), $params,
+            ));
+        }
+    }
+
+    public function testComparisonsKeepTheUpstreamAst(): void
+    {
+        $source = <<<'PHP'
+<?php
+f(std::map < A, B > ($x));
+f(std::map/**/<A,B>($x));
+f(std::map
+    <A,B>($x));
+f(std::map<A,B> $x);
+f(1, std::map<A,B> $x);
+f(std::map<3,4>($x));
+f(std::map<A + B,C>($x));
+f(std::map<A,B + C>($x));
+f(std::vector<A,B>($x));
+f(std::array<A,[1 + 2]>($x));
+f(std::func<A,B>($x));
+f((std::map < A), (B > $x));
+f(User::map<A,B>($x));
+f(App\std::map<A,B>($x));
+f(std::other<A,B>($x));
+f($obj->map<A,B>($x));
+f(factory<A,B>($x));
+$a = [std::map<A, B > $x];
+$b = std::map<A == B > $x;
+$c = std::map<3 and 4 > $x;
+$d = std::map<A ? B : C > $x;
+$e = std::map <=> $n;
+$f = std::map <= $n && std::map >= $n;
+$g = std::map << 2 >> 1;
+$h = $ok ? std::func<(A) : B > ($x);
+$i = $ok ? std::func<(A) : B > $x;
+$j = $ok ? $obj->toStdFunc<(A) : B > ($x);
+$k = $obj->toStdFunc();
+$l = $obj->toStdFunc < $x;
+f($obj->toStdMap<A, B> ($x));
+f($obj->toStdDict < A, B > ($x));
+$m = $obj->toStdVector < $x && $y > 1;
+$n = $obj->toStdArray <= 3;
+function outer(#[Attr(std::map<A,B> $x)] $x, $y = [1, std::map<A,B> $x]) {
+    return f(std::map<A,B> $x);
+}
+PHP;
+        foreach (['8.4', '8.5'] as $version) {
+            $target = PhpVersion::fromString($version);
+            $expected = (new PhpParser\ParserFactory())->createForVersion($target)->parse($source);
+            foreach ([false, true] as $lower) {
+                $actual = (new ParserFactory($lower))->createForVersion($target)->parse($source);
+                self::assertEquals($expected, $actual);
+            }
+        }
+    }
+
+    public function testAdjacentBuiltinsKeepGenericPriority(): void
+    {
+        $source = <<<'PHP'
+<?php
+f(std::map<A,B>($x));
+f(\STD::orderedMap< /* key */ string, App\User > ($x));
+function read(std::map<string, Item> $items, std::array<int, [2, 3,]> $matrix,
+              std::dict<string, array> &$dict, std::func<(int &, string): bool> $test): std::list<int> {}
+class Items {
+    public static std::map<int, \Item> $byId;
+    public function get(#[Attr] std::vector<Item> $items, std::map<int, namespace\Item> $map): std::vector<Item> {}
+    public function &list($key, #[Attr([1, 2])] std::map<string, Item> $map) {}
+    public function __construct(public readonly std::vector<Item> $items) {}
+}
+$ok = std::vector<int>($x) >= $n;
+$fn = $callbacks['fn']->toStdFunc<(int &, string): bool>();
+PHP;
+        foreach (['8.4', '8.5'] as $version) {
+            $parser = (new ParserFactory())->createForVersion(PhpVersion::fromString($version));
+            $ast = $parser->parse($source);
+            foreach ([$ast[0], $ast[1]] as $stmt) {
+                self::assertCount(1, $stmt->expr->args);
+                self::assertInstanceOf(GenericCall::class, $stmt->expr->args[0]->value);
+            }
+            $members = $ast[3]->stmts;
+            foreach ([...$ast[2]->params, ...$members[1]->params, $members[0], $members[2]->params[1],
+                $members[3]->params[0]] as $declaration) {
+                self::assertInstanceOf(GenericType::class, $declaration->type);
+            }
+            self::assertInstanceOf(GenericType::class, $ast[2]->returnType);
+            self::assertInstanceOf(Expr\BinaryOp\GreaterOrEqual::class, $ast[4]->expr->expr);
+            $conversion = $ast[5]->expr->expr;
+            self::assertInstanceOf(GenericConversion::class, $conversion);
+            self::assertTrue($conversion->generic->arguments[0]->getAttribute('byRef'));
+            self::assertSame('bool', $conversion->generic->result->toString());
+        }
+    }
+
+    public function testConversionTypeArgumentsStayOutOfRuntimeCalls(): void
+    {
+        $source = <<<'PHP'
+<?php
+$boxes[0]->toStdArray<int, [2, 3]>();
+$boxes[1]->toStdVector<\App\User>();
+$boxes[2]->toStdMap<string, int>();
+$boxes[3]->toStdOrderedMap<int, string>();
+$a->toStdList<bool>();
+$a->toStdDict<string, array>();
+PHP;
+        foreach (['8.4', '8.5'] as $version) {
+            $target = PhpVersion::fromString($version);
+            $raw = (new ParserFactory())->createForVersion($target)->parse($source);
+            $lowered = (new ParserFactory(true))->createForVersion($target)->parse($source);
+            foreach (['array', 'vector', 'map', 'orderedmap', 'list', 'dict'] as $i => $kind) {
+                self::assertInstanceOf(GenericConversion::class, $raw[$i]->expr);
+                self::assertSame($kind, $raw[$i]->expr->generic->name->name);
+                $call = $lowered[$i]->expr;
+                self::assertSame([], $call->args);
+                $key = $i < 4 ? GenericLowering::BOX_CONVERSION : GenericLowering::ARRAY_CONVERSION;
+                self::assertSame($kind, $call->getAttribute($key)->args[0]->value->value);
+            }
         }
     }
 
@@ -54,6 +177,15 @@ PHP;
     public static function invalidSyntax(): iterable
     {
         foreach ([
+            '$obj->toStdFunc <(): void>()', '$obj->toStdFunc<(): int>($x)', '$obj->other<(): int>()',
+            '$obj->toStdVector <int>()', '$obj->toStdVector<int>(3)', '$obj->toStdMap<int>()',
+            '$obj->toStdArray<int>()', '$obj->toStdArray<int, $length>()', '$obj->toStdList<int, string>()',
+            '$obj->toStdDict<int, int>($x)', '$obj->toStdVector<Type::Int>()', '$obj->toStdVector<User::class>()',
+            '$obj->toStdOther<int>()', 'User::toStdList<int>()', '$obj?->toStdList<int>()',
+            '$obj->toStdVector<(int): int>()', '$obj->toStdFunc<int>()', '$obj->toStdVector<std::list<int>>()',
+            'toStdFunc<(): int>()', 'User::toStdFunc<(): int>()', '$obj?->toStdFunc<(): int>()',
+            'std::vector <int>()', 'std::array/**/<int, 4>()', 'User::map<int, string>()',
+            'std::other<int>()', 'factory<int>()', '$obj->map<int>()',
             'std::array<int>()', 'std::array<int, [0 => 2]>()', 'std::vector<"int">()',
             'std::list<int, string>()', 'std::dict<int, string, bool>()', 'std::orderedMap<int>()',
             'std::array<int, 3, 4>()', 'std::array<int, []>()', 'std::array<int, [$n, 4]>()',
@@ -65,11 +197,29 @@ PHP;
             yield $expr => ['$v = ' . $expr . ';'];
         }
         foreach (['array', 'vector', 'map', 'orderedMap', 'list', 'dict'] as $kind) {
+            $method = 'toStd' . ucfirst($kind);
+            $arguments = match ($kind) {
+                'array' => 'Type::Int, 3',
+                'vector', 'list' => 'Type::Int',
+                default => 'Type::Str, Type::Int',
+            };
+            yield "legacy $method" => ["\$v = \$x->{$method}({$arguments});"];
             yield "legacy $kind factory" => ["std::{$kind}(Type::Int);"];
             yield "implicit $kind initializer" => ["std::{$kind}([1]);"];
         }
+        yield 'spaced signature' => ['function f(std::func <(int): int> $fn) {}'];
+        yield 'spaced type' => ['function f(std::map <int, string> $values) {}'];
+        yield 'truncated member' => ['std::'];
+        yield 'truncated dimensions' => ['std::array<int, [1,'];
+        yield 'truncated signature' => ['function f(std::func<(int &,'];
         yield 'closure parameter' => ['$fn = fn(std::list<int> $x) => 1;'];
         yield 'reference return' => ['function &f(): std::list<int> {}'];
+        yield 'callback reference return' => ['function f(std::func<(int): int &> $fn) {}'];
+        yield 'nested callback parameter' => ['function f(std::func<(std::list<int>): int> $cb) {}'];
+        yield 'nested callback result' => ['class C { public std::func<(): std::map<int, string>> $fn; }'];
+        yield 'nested callback' => ['class C { public std::func<(std::func<(): int>): int> $fn; }'];
+        yield 'container of callbacks' => ['$v = std::map<int, std::func<(string): int>>();'];
+        yield 'container references' => ['function f(std::vector<int &> $items) {}'];
     }
 
     public function testPhpLibraryStubPreservesTypesAndClassAliases(): void
@@ -77,9 +227,11 @@ PHP;
         $this->withSource(<<<'PHP'
 namespace Example;
 use Example\User as Item;
-class User {}
+class User { public std::func<(int &): void> $action; }
 function copyMap(std::map<int, Item> $items): std::map<int, Item> { return $items; }
-function callIt(std::func<(string): int> $fn): int { return $fn('hi'); }
+function callIt(std::func<(Item): int> $fn, Item $item): int { return $fn($item); }
+function makeLength(): std::func<(string): int> { return fn($text) => \strlen($text); }
+function mutate(std::func<(int &): void> $fn): void { $v = 1; $fn($v); }
 PHP, function (CompilerTest $compiler, string $file): void {
             $generator = new LibraryImportStubGenerator(
                 (new ReflectionProperty($compiler, 'parser'))->getValue($compiler),
@@ -87,8 +239,10 @@ PHP, function (CompilerTest $compiler, string $file): void {
             );
             $stub = $generator->generate([$file], []);
             self::assertStringContainsString('StdReturn(', $stub);
-            self::assertStringContainsString('StdSignature(', $stub);
-            self::assertSame(2, substr_count($stub, '\Example\User::class'));
+            self::assertSame(4, substr_count($stub, 'StdSignature('));
+            self::assertStringContainsString('\Closure $action', $stub);
+            self::assertStringContainsString("'int&'", $stub);
+            self::assertSame(3, substr_count($stub, '\Example\User::class'));
             self::assertNotEmpty((new PhpParser\ParserFactory())->createForHostVersion()->parse($stub));
             $compiler->addFiles([$file]);
             $compiler->prepareFile($file);
@@ -96,19 +250,770 @@ PHP, function (CompilerTest $compiler, string $file): void {
         });
     }
 
+    public function testOnlyUnprovenCallbackWritesNeedSignatureChecks(): void
+    {
+        $this->withSource(<<<'PHP'
+class Holder { public std::func<(int): int> $fn; }
+#[Native]
+class NativeHolder { public static std::func<(int): int> $fn; }
+function assign(Holder $h, std::func<(int): int> $cb, mixed $value, Closure $erased): void {
+    $h->fn = fn($n) => $n + 1;
+    NativeHolder::$fn = $cb;
+    $h->fn = $value;
+    NativeHolder::$fn = $erased;
+}
+PHP, function (CompilerTest $compiler, string $file): void {
+            $compiler->addFiles([$file]);
+            $compiler->prepareFile($file);
+            $code = file_get_contents($compiler->convertFile($file));
+            self::assertSame(2, substr_count($code, 'php::ClosureSignature '));
+            self::assertStringContainsString('typephp_check_callback_property(value, ', $code);
+            self::assertStringContainsString('typephp_check_callback_property(erased, ', $code);
+            self::assertStringContainsString('typephp_write_checked_callback(', $code);
+        });
+    }
+
+    public function testNativeSignatureNeverBuildsAZendClosure(): void
+    {
+        $this->withSource(<<<'PHP'
+#[Native] class N { public std::func<(N): N> $fn; }
+function apply(N $v): N {
+    $v->fn = fn($n) => $n;
+    return ($v->fn)($v);
+}
+PHP, function (CompilerTest $compiler, string $file): void {
+            $compiler->addFiles([$file]);
+            $compiler->prepareFile($file);
+            $code = file_get_contents($compiler->convertFile($file));
+            self::assertStringContainsString('std::function<php_n *(php_n *)>', $code);
+            self::assertStringNotContainsString('ClosureSignature', $code);
+            self::assertStringNotContainsString('typephp_call_cached(', $code);
+        });
+    }
+
+    public function testNativeContainerMethodsUseTypedStorage(): void
+    {
+        $this->withSource(<<<'PHP'
+#[Native] class Item { public int $id = 0; }
+#[Native] function take(std::vector<Item> $items): Item {
+    $saved = $items->copy();
+    if ($saved->contains($items[0])) {
+        return $saved->remove(0);
+    }
+    return $items->pop();
+}
+PHP, function (CompilerTest $compiler, string $file): void {
+            $compiler->addFiles([$file]);
+            $compiler->prepareFile($file);
+            $code = file_get_contents($compiler->convertFile($file));
+            self::assertStringContainsString('php::NativeContainerRootFrame<', $code);
+            self::assertStringContainsString('saved_ref = items_ref', $code);
+            self::assertStringContainsString('php::stdContains<php_item *>', $code);
+            self::assertStringContainsString('saved_ref.remove(', $code);
+            self::assertStringContainsString('items_ref.pop()', $code);
+            self::assertStringNotContainsString('StdContainerBox', $code);
+            self::assertStringNotContainsString('toStdContainer', $code);
+        });
+    }
+
+    public function testNativeMapProjectionUsesCallerStorage(): void
+    {
+        $this->withSource(<<<'PHP'
+#[Native] class Entry { public int $value = 0; }
+#[Native] function project(std::map<uint16,Entry> $items): std::vector<Entry> {
+    return $items->values();
+}
+#[Native] function one(std::map<uint16,Entry> $items): Entry {
+    $saved = $items->values();
+    return $saved->last();
+}
+PHP, function (CompilerTest $compiler, string $file): void {
+            $compiler->addFiles([$file]);
+            $compiler->prepareFile($file);
+            $code = file_get_contents($compiler->convertFile($file));
+            self::assertStringContainsString('typephp_result = php::stdMapProjection<php::StdVector<php_entry *>, false>', $code);
+            self::assertStringContainsString('php::NativeContainerRootFrame<', $code);
+            self::assertStringContainsString('php::stdEndpoint<true>(saved_ref)', $code);
+            self::assertStringNotContainsString('copyStdContainer', $code);
+            self::assertStringNotContainsString('toStdContainer', $code);
+            self::assertStringNotContainsString('StdContainerBox', $code);
+        });
+    }
+
+    public function testInlineAlgorithmsUseStorageParametersAndPromotedResults(): void
+    {
+        $this->withSource(<<<'PHP'
+function calculate(std::vector<uint16> $v, std::array<float32, 2> $a, std::vector<uint64> $wide): void {
+    $values = $v->filter(fn(int $n): bool => $n > 2)->map(fn(int $n): int => $n * 10);
+    $v->sort(fn(int $a, int $b): int => $a <=> $b);
+    $a->reduce(fn(float $acc, float $x): float => $acc + $x, 0.0);
+    $wide->reduce(fn(int $acc, int $n): int => $acc + $n, 0);
+}
+PHP, function (CompilerTest $compiler, string $file): void {
+            $compiler->addFiles([$file]);
+            $compiler->prepareFile($file);
+            $code = file_get_contents($compiler->convertFile($file));
+            self::assertMatchesRegularExpression('/\[\]\(uint16_t \w+\) mutable -> php::Bool/', $code);
+            self::assertMatchesRegularExpression('/\[\]\(uint16_t \w+\) mutable -> php::Int/', $code);
+            self::assertMatchesRegularExpression('/\[\]\(uint16_t \w+, uint16_t \w+\) mutable -> php::Int/', $code);
+            self::assertMatchesRegularExpression('/\[\]\(php::Float acc, float \w+\) mutable -> php::Float/', $code);
+            self::assertMatchesRegularExpression('/\[\]\(php::Int acc, uint64_t \w+\) mutable -> php::Int/', $code);
+            self::assertStringContainsString('php::Int n = static_cast<php::Int>(', $code);
+            self::assertStringContainsString('php::Float x = static_cast<php::Float>(', $code);
+            self::assertSame(1, substr_count($code, 'php::stdTransformFused<'));
+            self::assertStringNotContainsString('php::stdTransform<', $code);
+            self::assertStringNotContainsString('[](php::Var', $code);
+            self::assertStringNotContainsString('typephp_call_cached(', $code);
+            self::assertStringNotContainsString('php::toBoolExact(', $code);
+            self::assertStringNotContainsString('php::toIntExact(', $code);
+        });
+    }
+
+    public function testScalarPipelinesHaveOnlyOneTransformAndOneBox(): void
+    {
+        $this->withSource(<<<'PHP'
+function pipelines(std::vector<uint8> $v, std::array<float32, 2> $a, int $scale): void {
+    $one = $v->map(fn(uint8 $n): uint8 => $n * 10)
+             ->filter(fn(uint8 $n): bool => $n > 220)
+             ->filter(fn(int $n): bool => $n % 2 === 0)
+             ->map(function(int $n) use ($scale): uint16 { return $n * $scale; });
+    $two = $a->map(fn(float32 $n): float32 => $n + 1.0)
+             ->map(fn(float32 $n): float => $n + 1.0)
+             ->filter(fn(float $n): bool => $n > 0.0);
+    $three = $v->filter(fn($n) => $n > 0)->filter(fn($n) => $n < 10);
+}
+PHP, function (CompilerTest $compiler, string $file): void {
+            $compiler->addFiles([$file]);
+            $compiler->prepareFile($file);
+            $code = file_get_contents($compiler->convertFile($file));
+            self::assertSame(3, substr_count($code, 'php::stdTransformFused<'));
+            self::assertSame(3, substr_count($code, 'php::copyStdContainer('));
+            self::assertStringNotContainsString('php::stdTransform<', $code);
+            self::assertStringNotContainsString('typephp_call_cached(', $code);
+            self::assertStringContainsString('stdTransformFused<php::StdVector<uint16_t>, uint8_t, false>', $code);
+            self::assertStringContainsString('stdTransformFused<php::StdVector<php::Float>, float, true>', $code);
+            self::assertStringContainsString('stdTransformFused<php::StdVector<uint8_t>, uint8_t, true>', $code);
+            self::assertMatchesRegularExpression('/\(uint8_t \w+\) mutable -> uint8_t/', $code);
+            self::assertMatchesRegularExpression('/\(float \w+\) mutable -> float/', $code);
+        });
+    }
+
+    public function testScalarTerminalsDoNotAllocateIntermediateVectors(): void
+    {
+        $this->withSource(<<<'PHP'
+function totals(std::vector<uint8> $v, std::array<float32, 3> $a, int $seed): void {
+    $sum = $v->map(fn(uint8 $n): uint16 => $n * 2)
+             ->filter(fn(uint16 $n): bool => $n > 0)
+             ->reduce(fn(uint8 $s, uint16 $n): uint8 => $s + $n, $seed);
+    $f = $a->map(fn(float32 $n): float32 => $n + 1.0)
+           ->reduce(fn(float32 $s, float32 $n): float32 => $s + $n, 0.0);
+    $count = $v->filter(fn(uint8 $n): bool => $n < 128)->count();
+}
+PHP, function (CompilerTest $compiler, string $file): void {
+            $compiler->addFiles([$file]);
+            $compiler->prepareFile($file);
+            $code = file_get_contents($compiler->convertFile($file));
+            self::assertSame(3, substr_count($code, 'php::stdReduce<'));
+            self::assertStringContainsString('php::stdReduce<uint8_t, uint8_t>', $code);
+            self::assertStringContainsString('php::stdReduce<float, float>', $code);
+            self::assertStringContainsString('php::stdReduce<uint8_t, php::Int>', $code);
+            self::assertStringNotContainsString('php::stdTransform', $code);
+            self::assertStringNotContainsString('copyStdContainer(', $code);
+            self::assertStringNotContainsString('typephp_call_cached(', $code);
+        });
+    }
+
+    public function testScalarMapPipelinesBorrowEntriesAndPreserveKeys(): void
+    {
+        $this->withSource(<<<'PHP'
+function project(std::map<uint16, uint8> $m, std::orderedMap<uint16, uint8> $t): void {
+    $a = $t->filter(fn(uint8 $v): bool => $v > 2)->map(fn(uint8 $v): uint16 => $v * 2);
+    $b = $t->filter(fn(uint8 $v): bool => $v > 0)->keys();
+    $c = $m->values()->map(fn(uint8 $v): uint8 => $v + 1)
+           ->reduce(fn(int $s, uint8 $n): int => $s + $n, 0);
+    $d = $m->keys()->filter(fn(uint16 $k): bool => $k > 0)->last();
+    $e = $t->map(fn(uint8 $v): uint8 => $v + 1)->reduce(fn(uint8 $s, uint8 $n): uint8 => $s + $n, 0);
+    $f = $m->filter(fn(uint8 $v): bool => $v > 0)->contains(4);
+    $g = $m->keys()->count();
+    $h = $m->values()->isEmpty();
+}
+PHP, function (CompilerTest $compiler, string $file): void {
+            $compiler->addFiles([$file]);
+            $compiler->prepareFile($file);
+            $code = file_get_contents($compiler->convertFile($file));
+            self::assertSame(2, substr_count($code, 'php::stdTransformEntries<'));
+            self::assertSame(2, substr_count($code, 'php::stdReduceEntries<'));
+            self::assertStringContainsString('php::stdEndpointFused<true, uint16_t>', $code);
+            self::assertStringContainsString('php::stdIndexOfFused<uint8_t>', $code);
+            self::assertMatchesRegularExpression('/\.offsetSet\(\w+\.first, /', $code);
+            self::assertSame(2, substr_count($code, 'php::copyStdContainer('));
+            self::assertStringNotContainsString('php::stdMapProjection<', $code);
+            self::assertStringNotContainsString('php::stdTransform<', $code);
+        });
+    }
+
+    public function testMapFusionRespectsRehashOrderAndSideEffects(): void
+    {
+        $this->withSource(<<<'PHP'
+function effect(int $n): int { return $n; }
+function project(std::map<int, int> $m, std::orderedMap<int, int> $t): void {
+    $a = $m->filter(fn(int $v): bool => $v > 0)->reduce(fn(int $s, int $n): int => $s * 10 + $n, 0);
+    $b = $m->filter(fn(int $v): bool => $v > 0)->keys();
+    $c = $t->values()->map(fn(int $v): int => effect($v));
+    $d = $m->filter(fn(int $v): bool => $v > 0)->keys()->last();
+}
+PHP, function (CompilerTest $compiler, string $file): void {
+            $compiler->addFiles([$file]);
+            $compiler->prepareFile($file);
+            $code = file_get_contents($compiler->convertFile($file));
+            self::assertSame(2, substr_count($code, 'php::stdMapProjection<'));
+            self::assertSame(4, substr_count($code, 'php::stdTransform<'));
+            self::assertStringContainsString('php::stdEndpointFused<true, php::Int>', $code);
+            self::assertStringNotContainsString('php::stdTransformEntries<', $code);
+            self::assertStringNotContainsString('php::stdReduceEntries<', $code);
+        });
+    }
+
+    public function testProjectedSlicesTraverseMapEntriesWithoutBuildingAProjection(): void
+    {
+        $this->withSource(<<<'PHP'
+function pages(std::map<uint8, uint16> $m, std::orderedMap<string, uint8> $t, int $pos): void {
+    $keys = $m->keys()->slice($pos, 2);
+    $sum = $m->values()->slice(-3)->reduce(fn(int $s, uint16 $n): int => $s + $n, 0);
+    $last = $m->keys()->slice(1, 3)->last();
+    $value = $t->values()->slice(1, 2)->getOrDefault(1, 0);
+    $name = $t->filter(fn(uint8 $x): bool => $x > 2)->keys()->slice(0, 2)->last();
+    $count = $t->keys()->slice(-3, -1)->count();
+    $page = $m->values()->filter(fn(uint16 $n): bool => $n > 0)->slice(2, 1)
+              ->map(fn(uint16 $n): uint8 => $n * 10);
+}
+PHP, function (CompilerTest $compiler, string $file): void {
+            $compiler->addFiles([$file]);
+            $compiler->prepareFile($file);
+            $code = file_get_contents($compiler->convertFile($file));
+            self::assertSame(5, substr_count($code, 'php::stdSliceRange<0>'));
+            self::assertSame(2, substr_count($code, 'php::stdSliceRange<1>'));
+            self::assertSame(2, substr_count($code, 'php::stdTransformEntries<'));
+            self::assertSame(2, substr_count($code, 'php::copyStdContainer('));
+            self::assertStringContainsString('php::stdReduceEntries<php::Int>', $code);
+            self::assertStringContainsString('php::stdGetOrDefaultFused<php::StdLookup::Sequence, uint8_t>', $code);
+            self::assertStringNotContainsString('php::stdSlice<', $code);
+            self::assertStringNotContainsString('php::stdMapProjection<', $code);
+            self::assertStringNotContainsString('php::stdTransform<', $code);
+        });
+    }
+
+    public function testProjectedSlicesKeepHashRebuildsAndEffectfulBounds(): void
+    {
+        $this->withSource(<<<'PHP'
+function offset(): int { echo 'bound'; return 1; }
+function pages(std::map<int, int> $m, std::orderedMap<string, int> $t): void {
+    $a = $m->filter(fn(int $x): bool => $x > 0)->values()->slice(1, 2)->contains(1);
+    $b = $m->map(fn(int $x): int => $x + 1)->keys()->slice(1, 3)->last();
+    $c = $t->filter(fn(int $x): bool => $x > 0)->values()->slice(-2)->count();
+    $d = $m->keys()->slice(offset(), 1);
+}
+PHP, function (CompilerTest $compiler, string $file): void {
+            $compiler->addFiles([$file]);
+            $compiler->prepareFile($file);
+            $code = file_get_contents($compiler->convertFile($file));
+            self::assertSame(2, substr_count($code, 'php::stdTransform<'));
+            self::assertSame(2, substr_count($code, 'php::stdSliceRange<0>'));
+            self::assertSame(2, substr_count($code, 'php::stdSlice<'));
+            self::assertSame(1, substr_count($code, 'php::stdMapProjection<'));
+        });
+    }
+
+    public function testSlicesUseSourceBoundsAndSeparateSurvivorCounters(): void
+    {
+        $this->withSource(<<<'PHP'
+function pages(std::vector<uint8> $v, std::array<int, 4> $a, int $start, int $limit): void {
+    $sum = $v->slice($start, $limit)->reduce(fn(int $s, uint8 $x): int => $s + $x, 0);
+    $length = $a->slice(-3)->slice(1, -1)->count();
+    $page = $v->filter(fn(uint8 $x): bool => $x > 0)->slice(1, 2)->map(fn(uint8 $x): uint8 => $x * 3);
+    $last = $a->filter(fn(int $x): bool => $x > 0)->slice(0, 3)
+              ->filter(fn(int $x): bool => $x < 5)->slice(1)->last();
+}
+PHP, function (CompilerTest $compiler, string $file): void {
+            $compiler->addFiles([$file]);
+            $compiler->prepareFile($file);
+            $code = file_get_contents($compiler->convertFile($file));
+            self::assertSame(2, substr_count($code, 'php::stdSliceRange<0>'));
+            self::assertSame(1, substr_count($code, 'php::stdSliceRange<1>'));
+            self::assertSame(1, substr_count($code, 'php::stdSliceRange<2>'));
+            self::assertSame(3, substr_count($code, '.take('));
+            self::assertSame(1, substr_count($code, 'php::stdReduceEntries<php::Int>'));
+            self::assertSame(1, substr_count($code, 'php::stdTransformFused<'));
+            self::assertStringContainsString('php::stdEndpointFused<true, php::Int>', $code);
+            self::assertStringNotContainsString('php::stdSlice<', $code);
+            self::assertStringNotContainsString('php::stdTransform<', $code);
+        });
+    }
+
+    public function testDynamicSlicesShareOneSignCheckAndReuseBoundSnapshots(): void
+    {
+        $this->withSource(<<<'PHP'
+function page(std::vector<uint8> $v, int $start, int $limit, int $next): int {
+    return $v->filter(fn(uint8 $x): bool => $x > 0)->slice($start * $limit, $limit)
+             ->map(fn(uint8 $x): uint16 => $x * 3)->slice($next)
+             ->reduce(fn(int $s, uint16 $x): int => $s + $x, 0);
+}
+PHP, function (CompilerTest $compiler, string $file): void {
+            $compiler->addFiles([$file]);
+            $compiler->prepareFile($file);
+            $code = file_get_contents($compiler->convertFile($file));
+            self::assertSame(1, substr_count($code, 'php::stdSliceRange<2>'));
+            self::assertSame(1, substr_count($code, 'php::stdReduceEntries<php::Int>'));
+            self::assertSame(1, substr_count($code, 'php::stdReduce<uint16_t, php::Int>'));
+            self::assertSame(2, substr_count($code, '.take('));
+            self::assertSame(2, substr_count($code, 'php::stdSlice<'));
+            self::assertSame(2, substr_count($code, 'php::stdTransform<'));
+            self::assertStringNotContainsString('copyStdContainer(', $code);
+            self::assertSame(1, preg_match(
+                '/const bool (\w+) = (\w+) < 0 \|\| (\w+) < 0 \|\| (\w+) < 0;/', $code, $bounds,
+            ));
+            self::assertStringContainsString(".window(0, {$bounds[2]}, {$bounds[3]})", $code);
+            self::assertStringContainsString(".window(1, {$bounds[4]})", $code);
+            self::assertStringContainsString("{$bounds[1]} ? php::stdReduce<", $code);
+        });
+    }
+
+    public function testSlicesKeepNegativeLiteralsAndSideEffectsStaged(): void
+    {
+        $this->withSource(<<<'PHP'
+function observe(int $n): int { echo $n; return $n; }
+function slices(std::vector<int> $v, int $offset): void {
+    $tail = $v->filter(fn(int $x): bool => $x > 0)->slice(-2)->first();
+    $variable = $v->filter(fn(int $x): bool => $x > 0)->slice(0, observe($offset))->count();
+    $ordered = $v->map(fn(int $x): int => observe($x))->slice(0, 1);
+    $dynamic = $v->slice(observe(1))->map(fn(int $x): int => $x + 2);
+}
+PHP, function (CompilerTest $compiler, string $file): void {
+            $compiler->addFiles([$file]);
+            $compiler->prepareFile($file);
+            $code = file_get_contents($compiler->convertFile($file));
+            self::assertSame(4, substr_count($code, 'php::stdSlice<'));
+            self::assertStringNotContainsString('php::stdSliceRange<', $code);
+        });
+    }
+
+    public function testFusedLookupsDistinguishDirectPositionsSurvivorsAndMapKeys(): void
+    {
+        $this->withSource(<<<'PHP'
+function queries(std::vector<uint8> $v, std::map<uint16, int> $m, int $pos): void {
+    $a = $v->slice(-3)->map(fn(uint8 $x): uint16 => $x * 10)->getOrDefault($pos, 0);
+    $b = $v->filter(fn(uint8 $x): bool => $x > 1)->slice(1, 3)->keyExists($pos);
+    $c = $m->map(fn(int $x): int => $x + 1)->filter(fn(int $x): bool => $x > 1)->getOrDefault($pos, -1);
+    $d = $m->keys()->getOrDefault($pos, 0);
+    $e = $m->filter(fn(int $x): bool => $x > 1)->keyExists($pos);
+}
+PHP, function (CompilerTest $compiler, string $file): void {
+            $compiler->addFiles([$file]);
+            $compiler->prepareFile($file);
+            $code = file_get_contents($compiler->convertFile($file));
+            self::assertStringContainsString('stdGetOrDefaultFused<php::StdLookup::Index, uint16_t>', $code);
+            self::assertStringContainsString('stdKeyExistsFused<php::StdLookup::Sequence>', $code);
+            self::assertStringContainsString('stdGetOrDefaultFused<php::StdLookup::Key, php::Int>', $code);
+            self::assertStringContainsString('stdGetOrDefaultFused<php::StdLookup::Sequence, uint16_t>', $code);
+            self::assertStringContainsString('stdKeyExistsFused<php::StdLookup::Key>', $code);
+            self::assertStringNotContainsString('php::stdTransform', $code);
+            self::assertStringNotContainsString('php::stdSlice<', $code);
+            self::assertStringNotContainsString('php::stdMapProjection', $code);
+            self::assertStringNotContainsString('copyStdContainer(', $code);
+        });
+    }
+
+    public function testLookupsRetainEagerArgumentsAndRequiredHashRebuilds(): void
+    {
+        $this->withSource(<<<'PHP'
+function effect(): int { echo 'effect'; return 0; }
+function queries(std::vector<int> $v, std::map<int, int> $m, int $i): void {
+    $a = $v->filter(fn(int $x): bool => $x > 0)->getOrDefault(0, effect());
+    $b = $v->map(fn(int $x): int => $x + 1)->keyExists(effect());
+    $c = $v->map(fn(int $x): int => effect())->getOrDefault(0, -1);
+    $d = $v->map(fn(int $x): int => $x + 1)->getOrDefault($i, ++$i);
+    $e = $m->filter(fn(int $x): bool => $x > 0)->values()->getOrDefault(0, -1);
+}
+PHP, function (CompilerTest $compiler, string $file): void {
+            $compiler->addFiles([$file]);
+            $compiler->prepareFile($file);
+            $code = file_get_contents($compiler->convertFile($file));
+            self::assertSame(5, substr_count($code, 'php::stdTransform<'));
+            self::assertSame(3, substr_count($code, 'php::stdGetOrDefault<'));
+            self::assertSame(1, substr_count($code, 'php::stdKeyExists('));
+            self::assertSame(1, substr_count($code, 'stdGetOrDefaultFused<php::StdLookup::Sequence, php::Int>'));
+        });
+    }
+
+    public function testScalarQueriesSearchThePipelineWithoutBuildingAVector(): void
+    {
+        $this->withSource(<<<'PHP'
+function findValues(std::vector<uint8> $v, std::array<float32, 3> $a, int $needle): void {
+    $first = $v->map(fn(uint8 $x): uint16 => $x + 1)->first();
+    $last = $a->filter(fn(float32 $x): bool => $x > 0.0)->last();
+    $missing = $v->filter(fn(uint8 $x): bool => $x > 2)->isEmpty();
+    $contains = $v->map(fn(uint8 $x): uint8 => $x * 2)->contains($needle);
+    $index = $v->filter(fn(uint8 $x): bool => $x > 2)
+               ->map(fn(uint8 $x): uint16 => $x + 1)->indexOf(42);
+}
+PHP, function (CompilerTest $compiler, string $file): void {
+            $compiler->addFiles([$file]);
+            $compiler->prepareFile($file);
+            $code = file_get_contents($compiler->convertFile($file));
+            self::assertStringContainsString('php::stdEndpointFused<false, uint16_t>', $code);
+            self::assertStringContainsString('php::stdEndpointFused<true, float>', $code);
+            self::assertStringContainsString('php::stdEmptyFused(', $code);
+            self::assertStringContainsString('php::stdIndexOfFused<uint8_t>', $code);
+            self::assertStringContainsString('php::stdIndexOfFused<uint16_t>', $code);
+            self::assertStringNotContainsString('php::stdTransform', $code);
+            self::assertStringNotContainsString('copyStdContainer(', $code);
+            self::assertStringNotContainsString('typephp_call_cached(', $code);
+        });
+    }
+
+    public function testQueriesKeepEffectfulArgumentsAndCallbacksStaged(): void
+    {
+        $this->withSource(<<<'PHP'
+function target(): int { return 3; }
+function queries(std::vector<int> $v, std::func<(int): bool> $predicate): void {
+    $a = $v->map(fn(int $n): int => $n + 1)->contains(target());
+    $b = $v->filter(fn(int $n): bool => $n > 0)->indexOf(target());
+    $c = $v->filter($predicate)->first();
+    $d = $v->map(fn(int $n): int => target())->last();
+    $e = $v->map(fn(int $n): int => target())->isEmpty();
+}
+PHP, function (CompilerTest $compiler, string $file): void {
+            $compiler->addFiles([$file]);
+            $compiler->prepareFile($file);
+            $code = file_get_contents($compiler->convertFile($file));
+            self::assertSame(5, substr_count($code, 'php::stdTransform<'));
+            self::assertStringNotContainsString('Fused', $code);
+        });
+    }
+
+    public function testScalarTerminalsPreserveObservableStageBoundaries(): void
+    {
+        $this->withSource(<<<'PHP'
+function initial(): int { return 1; }
+function effect(int $n): int { return $n; }
+function totals(std::vector<int> $v, std::func<(int, int): int> $add): void {
+    $a = $v->map(fn(int $n): int => $n + 1)->reduce(fn(int $s, int $n): int => $s + $n, initial());
+    $b = $v->filter(fn(int $n): bool => $n > 0)->reduce(fn(int $s, int $n): int => effect($n), 0);
+    $c = $v->map(fn(int $n): int => $n + 1)->reduce($add, 0);
+    $d = $v->map(fn(int $n): int => effect($n))->count();
+}
+PHP, function (CompilerTest $compiler, string $file): void {
+            $compiler->addFiles([$file]);
+            $compiler->prepareFile($file);
+            $code = file_get_contents($compiler->convertFile($file));
+            self::assertSame(4, substr_count($code, 'php::stdTransform<'));
+            self::assertSame(3, substr_count($code, 'php::stdReduce<'));
+        });
+    }
+
+    public function testSizeQueriesAndKeyChecksDiscardUnusedMapsBeforeEmittingClosures(): void
+    {
+        $this->withSource(<<<'PHP'
+function sizes(std::vector<uint8> $v, std::array<float32, 3> $a, std::map<uint8, int> $m, int $factor): void {
+    $count = $v->map(fn(uint8 $x): uint16 => $x * $factor)->map(fn(uint16 $x): bool => $x > 0)->count();
+    $empty = $a->map(fn(float32 $x): float32 => $x + 1.0)->slice(-2, 1)->isEmpty();
+    $part = $v->slice(1)->map(function (uint8 $x): int { return $x + 5; })->slice(0, 2)->count();
+    $exists = $m->map(fn(int $x): int => $x + 1)->keyExists(1);
+    $keys = $m->map(fn(int $x): int => $x * 3)->keys()->count();
+    $values = $m->values()->map(fn(int $x): bool => $x > 5)->isEmpty();
+}
+PHP, function (CompilerTest $compiler, string $file): void {
+            $compiler->addFiles([$file]);
+            $compiler->prepareFile($file);
+            $code = file_get_contents($compiler->convertFile($file));
+            self::assertSame(2, substr_count($code, 'php::stdSliceRange<0>'));
+            self::assertStringContainsString('php::stdKeyExists(', $code);
+            self::assertStringContainsString('.size()', $code);
+            foreach (['mutable ->', 'php::stdTransform', 'php::stdReduce', 'php::stdEmptyFused',
+                'php::stdMapProjection', 'php::stdSlice<', 'copyStdContainer('] as $unneeded) {
+                self::assertStringNotContainsString($unneeded, $code);
+            }
+        });
+    }
+
+    public function testUnusedMapsKeepPredicateInputsAndSliceFallbackStorage(): void
+    {
+        $this->withSource(<<<'PHP'
+function stats(std::vector<uint8> $v, int $offset): void {
+    $count = $v->map(fn(uint8 $x): uint16 => $x * 10)
+               ->filter(fn(uint16 $x): bool => $x > 255)
+               ->map(fn(uint16 $x): bool => $x > 500)
+               ->slice($offset, 3)->map(fn(bool $b): int => 1)->count();
+}
+PHP, function (CompilerTest $compiler, string $file): void {
+            $compiler->addFiles([$file]);
+            $compiler->prepareFile($file);
+            $code = file_get_contents($compiler->convertFile($file));
+            self::assertSame(2, substr_count($code, 'mutable ->'));
+            self::assertSame(2, substr_count($code, 'php::stdTransform<'));
+            self::assertStringContainsString('php::stdSlice<uint16_t>', $code);
+            self::assertStringContainsString('php::stdReduceEntries<php::Int>', $code);
+            self::assertStringContainsString('.take(0)', $code);
+        });
+    }
+
+    public function testUnusedMapsPreserveNativeChecksAndPotentiallyTrappingArithmetic(): void
+    {
+        $this->withSource(<<<'PHP'
+#[Native] class Row { public int $id = 1; }
+function stats(std::vector<int> $v, std::array<Row, 2> $rows, int $divisor): void {
+    $a = $v->map(fn(int $n): int => $n + 7)->map(fn(int $n): int => 1 + $n / $divisor)->count();
+    $b = $v->map(fn(int $n): bool => ($n % $divisor) === 0)->isEmpty();
+    $c = $rows->map(fn(Row $r): int => $r->id)->count();
+}
+PHP, function (CompilerTest $compiler, string $file): void {
+            $compiler->addFiles([$file]);
+            $compiler->prepareFile($file);
+            $code = file_get_contents($compiler->convertFile($file));
+            self::assertSame(4, substr_count($code, 'mutable ->'));
+            self::assertStringContainsString('php::stdReduce<php::Int, php::Int>', $code);
+            self::assertStringContainsString('php::stdEmptyFused(', $code);
+            self::assertStringContainsString('php::nativeRequireObject(', $code);
+        });
+    }
+
+    public function testFusionKeepsNativeDivisionAndRemainder(): void
+    {
+        $this->withSource(<<<'PHP'
+function divide(std::vector<int> $v, int $divisor): void {
+    $out = $v->map(fn(int $n): int => $n / $divisor)
+             ->filter(fn(int $n): bool => 10 % $n === 0);
+}
+PHP, function (CompilerTest $compiler, string $file): void {
+            $compiler->addFiles([$file]);
+            $compiler->prepareFile($file);
+            $code = file_get_contents($compiler->convertFile($file));
+            self::assertSame(1, substr_count($code, 'php::stdTransformFused<'));
+            self::assertStringNotContainsString('php::stdTransform<', $code);
+            self::assertStringNotContainsString('php::fn::mod(', $code);
+        });
+    }
+
+    public function testNonFusiblePipelinesStayStaged(): void
+    {
+        $this->withSource(<<<'PHP'
+function other(int $n): int { return $n; }
+function pipelines(std::vector<int> $v, std::map<int,int> $m, std::func<(int): int> $op): void {
+    $a = $v->filter(fn(int $n): bool => $n > 0)->map(fn(int $n): int => other($n));
+    $b = $v->map(fn(int $n): int => $n + 1)->map($op);
+    $c = $v->map(fn(int $n): int => $n << 1)->filter(fn(int $n): bool => $n > 0);
+    $d = $m->filter(fn(int $n): bool => $n > 0)->map(fn(int $n): int => $n + 1);
+    $count = 0;
+    $e = $v->filter(function(int $n) use (&$count): bool { $count++; return true; })
+           ->map(fn(int $n): int => $n * 2);
+    $f = $v->map(fn(int $n): int => $n + 1);
+    $g = $f->map(fn(int $n): int => $n * 2);
+}
+PHP, function (CompilerTest $compiler, string $file): void {
+            $compiler->addFiles([$file]);
+            $compiler->prepareFile($file);
+            $code = file_get_contents($compiler->convertFile($file));
+            self::assertStringNotContainsString('php::stdTransformFused<', $code);
+            self::assertSame(12, substr_count($code, 'php::stdTransform<'));
+        });
+    }
+
+    public function testInlineAlgorithmsWithExplicitStorage(): void
+    {
+        $this->withSource(<<<'PHP'
+function calculate(std::vector<uint8> $v, std::array<float32, 2> $f): void {
+    $small = $v->map(fn(uint8 $n): uint8 => $n * 10);
+    $small->reduce(fn(uint16 $sum, uint8 $n): uint16 => $sum + $n, 0);
+    $rounded = $f->map(fn(float32 $x): float32 => $x + 1.0);
+    $wide = $v->map(fn(int $n): int16 => $n * 10);
+}
+PHP, function (CompilerTest $compiler, string $file): void {
+            $compiler->addFiles([$file]);
+            $compiler->prepareFile($file);
+            $code = file_get_contents($compiler->convertFile($file));
+            self::assertMatchesRegularExpression('/\[\]\(uint8_t \w+\) mutable -> uint8_t/', $code);
+            self::assertMatchesRegularExpression('/\[\]\(uint16_t \w+, uint8_t \w+\) mutable -> uint16_t/', $code);
+            self::assertMatchesRegularExpression('/\[\]\(float \w+\) mutable -> float/', $code);
+            self::assertStringContainsString('php::stdReduce<uint8_t, uint16_t>', $code);
+            self::assertStringContainsString('php::stdTransform<php::StdVector<int16_t>', $code);
+            self::assertStringNotContainsString('typephp_call_cached(', $code);
+        });
+    }
+
+    public function testInlineNativeObjectCaptureAndMixedAccumulator(): void
+    {
+        $this->withSource(<<<'PHP'
+#[Native] class Item { public int $id = 0; }
+#[Native] function sum(std::vector<Item> $items, Item $selected): int {
+    return $items->filter(fn(Item $i): bool => $i === $selected)
+                 ->reduce(fn(int $acc, Item $i): int => $acc + $i->id, 0);
+}
+PHP, function (CompilerTest $compiler, string $file): void {
+            $compiler->addFiles([$file]);
+            $compiler->prepareFile($file);
+            $code = file_get_contents($compiler->convertFile($file));
+            self::assertStringContainsString('(php_item *i) mutable -> php::Bool', $code);
+            self::assertStringContainsString('(php::Int acc, php_item *i) mutable -> php::Int', $code);
+            self::assertStringContainsString('php::nativeRequireObject(i,', $code);
+            self::assertStringContainsString('php::stdReduceEntries<php::Int>', $code);
+            self::assertStringNotContainsString('php::stdTransform<', $code);
+            self::assertStringContainsString('php::NativeRootSlot', $code);
+            self::assertStringNotContainsString('typephp_call_cached(', $code);
+            self::assertStringNotContainsString('copyStdContainer', $code);
+            self::assertStringNotContainsString('std::function<', $code);
+        });
+    }
+
+    public function testNativeFieldPipelinesKeepTypedStorageAndRoots(): void
+    {
+        $this->withSource(<<<'PHP'
+#[Native] class Row { public uint8 $id = 0; public float32 $score = 1.0; }
+#[Native] function stats(std::vector<Row> $v, std::orderedMap<uint16, Row> $tree, std::map<string, Row> $m): void {
+    $a = $v->map(fn(Row $r): uint8 => $r->id * 10)->filter(fn(uint8 $n): bool => $n > 0);
+    $b = $v->map(fn(Row $r): float32 => $r->score + 1.0)
+           ->reduce(fn(float $s, float32 $n): float => $s + $n, 0.0);
+    $c = $tree->filter(fn(Row $r): bool => $r->id > 0)->map(fn(Row $r): Row => $r);
+    $d = $m->values()->filter(fn(Row $r): bool => $r->id > 0)
+           ->reduce(fn(int $s, Row $r): int => $s + $r->id, 0);
+}
+PHP, function (CompilerTest $compiler, string $file): void {
+            $compiler->addFiles([$file]);
+            $compiler->prepareFile($file);
+            $code = file_get_contents($compiler->convertFile($file));
+            self::assertStringContainsString('php::stdTransformFused<php::StdVector<uint8_t>, php_row *, true>', $code);
+            self::assertStringContainsString('php::stdReduceEntries<php::Float>', $code);
+            self::assertStringContainsString('php::stdTransformEntries<php::StdOrderedMap<uint16_t, php_row *>, false, true>', $code);
+            self::assertStringContainsString('php::stdReduceEntries<php::Int>', $code);
+            self::assertStringContainsString('php::nativeRequireObject(', $code);
+            self::assertStringNotContainsString('php::stdTransform<', $code);
+            self::assertStringNotContainsString('php::stdMapProjection<', $code);
+            self::assertStringNotContainsString('typephp_call_cached(', $code);
+        });
+    }
+
+    public function testNativeEffectsAndShortCircuitQueriesRemainStaged(): void
+    {
+        $this->withSource(<<<'PHP'
+#[Native] class Row {
+    public int $id = 0;
+    public function touch(): int { return ++$this->id; }
+}
+function effects(std::vector<Row> $v, std::array<Row, 2> $slots): void {
+    $a = $v->map(fn(Row $r): int => $r->touch())->count();
+    $b = $v->map(fn(Row $r): Row => new Row())->count();
+    $c = $v->map(fn(Row $r): int => ++$r->id)->count();
+    $d = $slots->map(fn(Row $r): int => $r->id)->first();
+    $e = $slots->filter(fn(Row $r): bool => true)->isEmpty();
+}
+PHP, function (CompilerTest $compiler, string $file): void {
+            $compiler->addFiles([$file]);
+            $compiler->prepareFile($file);
+            $code = file_get_contents($compiler->convertFile($file));
+            self::assertSame(5, substr_count($code, 'php::stdTransform<'));
+            self::assertStringNotContainsString('php::stdReduce', $code);
+            self::assertStringNotContainsString('php::stdEndpointFused<', $code);
+            self::assertStringNotContainsString('php::stdEmptyFused(', $code);
+        });
+    }
+
+    public function testNativeContainerAlgorithmsKeepTypedResults(): void
+    {
+        $this->withSource(<<<'PHP'
+#[Native] class Item { public int $id = 0; }
+#[Native] function select(std::vector<Item> $items): std::vector<Item> {
+    return $items->filter(fn(Item $i): bool => $i->id > 0)->map(fn(Item $i): Item => $i)->slice(0);
+}
+PHP, function (CompilerTest $compiler, string $file): void {
+            $compiler->addFiles([$file]);
+            $compiler->prepareFile($file);
+            $code = file_get_contents($compiler->convertFile($file));
+            self::assertStringContainsString('php::stdTransformFused<php::StdVector<php_item *>, php_item *, true, true>', $code);
+            self::assertStringNotContainsString('php::stdTransform<', $code);
+            self::assertStringContainsString('typephp_result = php::stdSlice<php_item *>', $code);
+            self::assertStringContainsString('php::NativeContainerRootFrame<', $code);
+            self::assertStringNotContainsString('copyStdContainer', $code);
+            self::assertStringNotContainsString('typephp_call_cached(', $code);
+            self::assertStringNotContainsString('StdContainerBox', $code);
+        });
+    }
+
+    public function testNativeContainerResultUsesCallerStorage(): void
+    {
+        $this->withSource(<<<'PHP'
+namespace Items {
+    #[\Native] class Item { public int $value = 0; }
+    #[\Native] function getItems(): std::vector<Item> {
+        $items = std::vector<Item>();
+        $items[] = new Item();
+        return $items;
+    }
+    #[\Native] function forward(): std::vector<Item> {
+        return getItems();
+    }
+    #[\Native] function snapshot(std::vector<Item> $borrowed): std::vector<Item> {
+        return $borrowed;
+    }
+    #[\Native] function makeMap(): std::map<int, Item> {
+        $map = std::map<int, Item>();
+        return $map;
+    }
+    #[\Native] function makeOrdered(): std::orderedMap<int, Item> {
+        $ordered = std::orderedMap<int, Item>();
+        return $ordered;
+    }
+    #[\Native] function makeArray(): std::array<Item, [2]> {
+        $pair = std::array<Item, [2]>();
+        return $pair;
+    }
+    #[\Native] function cleanup(): std::vector<Item> {
+        $original = std::vector<Item>();
+        try {
+            return $original;
+        } finally {
+            $original->clear();
+        }
+    }
+}
+namespace {
+    use function Items\getItems as fetch;
+    function main(): void {
+        $items = fetch();
+        $items[0]->value++;
+    }
+}
+PHP, function (CompilerTest $compiler, string $file): void {
+            $compiler->addFiles([$file]);
+            $compiler->prepareFile($file);
+            $code = file_get_contents($compiler->convertFile($file));
+            self::assertStringContainsString('void php_items__getitems(php::StdVector<php_items__item *> &typephp_result)', $code);
+            self::assertStringContainsString('typephp_result = std::move(items_ref);', $code);
+            self::assertStringContainsString('typephp_result = std::move(map_ref);', $code);
+            self::assertStringContainsString('typephp_result = std::move(ordered_ref);', $code);
+            self::assertStringContainsString('typephp_result = pair_ref;', $code);
+            self::assertStringContainsString('typephp_result = borrowed_ref;', $code);
+            self::assertStringContainsString('php_items__getitems(typephp_result);', $code);
+            self::assertStringContainsString('php_items__getitems(items_ref)', $code);
+            self::assertMatchesRegularExpression('/tmp_var_\d+_ref = original_ref;/', $code);
+            self::assertMatchesRegularExpression('/typephp_result = std::move\(tmp_var_\d+_ref\);/', $code);
+            self::assertSame(7, substr_count($code, 'php::NativeContainerRootFrame<'));
+            self::assertStringNotContainsString('StdContainerBox', $code);
+            self::assertStringNotContainsString('toStdContainer', $code);
+            self::assertStringNotContainsString('php::Var items', $code);
+            self::assertStringNotContainsString('typephp_read_property_cached(', $code);
+            self::assertStringNotContainsString('typephp_write_property_cached(', $code);
+        });
+    }
+
     private function withSource(string $source, callable $check): void
     {
         global $translator;
-        $directory = sys_get_temp_dir() . '/generic-' . bin2hex(random_bytes(6));
-        mkdir($directory);
-        $file = $directory . '/generic.php';
+        $file = sys_get_temp_dir() . '/generic-' . bin2hex(random_bytes(12)) . '.php';
         file_put_contents($file, '<?php ' . $source);
         try {
             $translator = CompilerTest::create(TYPEPHP_ROOT_PATH);
             $check($translator, $file);
         } finally {
             unlink($file);
-            rmdir($directory);
         }
     }
 
@@ -129,6 +1034,177 @@ PHP, function (CompilerTest $compiler, string $file): void {
 
     public static function invalidPrograms(): iterable
     {
+        $native = '#[Native] class N { public std::func<(N): N> $cb; } ';
+        foreach (['while ($b) { $cb = $n->cb; break; }', 'if ($b) { $cb = $n->cb; }',
+            'try { $cb = $n->cb; } catch (Error $e) {}',
+            'switch ($b) { case true: $cb = $n->cb; break; }'] as $branch) {
+            yield "possibly uninitialized $branch" => [
+                $native . 'function f(N $n, bool $b) { ' . $branch . ' $cb($n); }', 'may be uninitialized',
+            ];
+        }
+        yield 'native interface parameter' => [$native . 'interface I { public function f(std::func<(N): N> $cb): void; }', 'Zend class boundary'];
+        yield 'native interface result' => [$native . 'interface I { public function f(): std::func<(): N>; }', 'Zend class boundary'];
+        yield 'null callback argument' => ['class A {} function f(std::func<(A): A> $fn) { $fn(null); }', 'argument type'];
+        yield 'list default' => ['class P { public std::list<int> $v = ["bad"]; }', 'declared element type'];
+        yield 'dict default' => ['class P { public static std::dict<string,int> $v = [1 => 1]; }', 'declared key type'];
+        foreach (['vector<int>()' => '[] = "23"', 'array<int,2>()' => '[0] = 1.5', 'map<int,A>()' => '[1] = null',
+            'orderedMap<string,bool>()' => '["a"] = 1', 'vector<float>()' => '[] = "1.5"'] as $type => $write) {
+            yield "strict $type" => ['class A {} function f() { $v = std::' . $type . '; $v' . $write . '; }', 'value must have type'];
+        }
+        foreach (['$v[1] = 1', '$v[1] += 1', 'unset($v[1])', 'isset($v[1])', 'echo $v[1]'] as $write) {
+            yield "strict key $write" => ['function f() { $v = std::map<string,int>(); ' . $write . '; }', 'key must have type'];
+        }
+        foreach (['vector<int>', 'map<int,int>', 'orderedMap<int,int>', 'array<int,2>', 'list<int>', 'dict<int,int>'] as $kind) {
+            yield "unset $kind" => ['function f() { $v = std::' . $kind . '(); unset($v); }', 'bindings cannot be unset'];
+        }
+        $local = 'function f($raw) { $v = std::vector<int>(); ';
+        foreach (['$v = $raw;', '[$v] = $raw;', 'foreach ($raw as $v) {}', 'foreach ($raw as $v => $x) {}'] as $write) {
+            yield "replace $write" => [$local . $write . ' }', 'binding'];
+        }
+        yield 'recovered binding' => ['function f($x) { $v = $x->toStdVector<int>(); $v = 1; }', 'bindings cannot be replaced'];
+        yield 'clear argument' => [$local . '$v->clear(1); }', 'takes no arguments'];
+        yield 'clear during iteration' => [$local . 'foreach ($v as $x) { $v->clear(); } }', 'structurally modify'];
+        foreach (['pop()', 'remove(0)'] as $method) {
+            yield "$method during iteration" => [$local . 'foreach ($v as $x) { $v->' . $method . '; } }', 'structurally modify'];
+            yield "$method on array" => ['function f(std::array<int,2> $a) { $a->' . $method . '; }', 'requires std::vector'];
+        }
+        foreach (['count(1)', 'copy(1)', 'keyExists()', 'getOrDefault(1)', 'pop(1)', 'remove()'] as $method) {
+            yield "arity $method" => [$local . '$v->' . $method . '; }', 'positional argument'];
+        }
+        foreach (['push(1)', 'insert(0, 1)', 'resize(3)'] as $method) {
+            yield "$method during iteration" => [$local . 'foreach ($v as $x) { $v->' . $method . '; } }', 'structurally modify'];
+        }
+        foreach (['push()', 'insert(0)', 'resize()', 'first(0)', 'last(1)', 'capacity(2)', 'fill()'] as $method) {
+            yield "arity $method" => [$local . '$v->' . $method . '; }', 'positional argument'];
+        }
+        foreach (['push("v")', 'insert(0, "v")', 'fill("v")'] as $method) {
+            yield "wrong value $method" => [$local . '$v->' . $method . '; }', 'value must have type'];
+        }
+        foreach (['insert("1", 2)', 'resize(2.5)'] as $method) {
+            yield "wrong size or index $method" => [$local . '$v->' . $method . '; }', 'key must have type'];
+        }
+        $map = 'function f(std::map<uint16,float32> $m) { ';
+        foreach (['insert(1, 3.5)', 'remove(0)'] as $method) {
+            yield "map $method during iteration" => [$map . 'foreach ($m as $x) { $m->' . $method . '; } }', 'structurally modify'];
+        }
+        yield 'map insert key' => [$map . '$m->insert("key", 2.0); }', 'key must have type'];
+        yield 'map insert value' => [$map . '$m->insert(2, "value"); }', 'value must have type'];
+        yield 'map remove key' => [$map . '$m->remove(false); }', 'key must have type'];
+        yield 'map push' => [$map . '$m->push(10); }', 'requires std::vector'];
+        yield 'map first' => [$map . '$m->first(); }', 'requires std::vector'];
+        yield 'vector keys' => [$local . '$v->keys(); }', 'requires std::map'];
+        yield 'array resize' => ['function f(std::array<int,2> $a) { $a->resize(1); }', 'requires std::vector'];
+        yield 'projection key width' => ['function take(std::vector<int16> $v) {} ' . $map . 'take($m->keys()); }', 'matching std container'];
+        yield 'projection value width' => ['function take(std::vector<float> $v) {} ' . $map . 'take($m->values()); }', 'matching std container'];
+        yield 'native projection cannot escape' => ['#[Native] class Entry {} function f(std::map<int,Entry> $m) { $x = std::any($m->values()); }', 'Native'];
+        foreach (['swapRemove(0)', 'sort()', 'reverse()'] as $method) {
+            yield "$method during iteration" => [$local . 'foreach ($v as $x) { $v->' . $method . '; } }', 'structurally modify'];
+        }
+        foreach (['slice()', 'slice(1, 2, 3)', 'indexOf()', 'sort(1, 2)', 'filter()', 'swapRemove()'] as $method) {
+            yield "arity $method" => [$local . '$v->' . $method . '; }', 'positional argument'];
+        }
+        foreach (['slice("0")', 'slice(1, 1.5)', 'swapRemove(true)'] as $method) {
+            yield "wrong algorithm index $method" => [$local . '$v->' . $method . '; }', 'key must have type'];
+        }
+        yield 'wrong indexOf needle' => [$local . '$v->indexOf("a"); }', 'value must have type'];
+        yield 'vector filter type' => [$local . '$v->filter(fn(string $s): bool => true); }', 'matching std::func'];
+        yield 'vector filter predicate' => [$local . '$v->filter(fn(int $n): int => $n); }', 'return type'];
+        yield 'vector map unknown' => [$local . '$m = $v->map($raw); }', 'matching std::func'];
+        yield 'vector map void' => [$local . '$m = $v->map(function(int $n): void {}); }', 'matching std::func'];
+        yield 'vector map by reference' => [$local . '$m = $v->map(function(int &$n): int { return $n; }); }', 'matching std::func'];
+        yield 'vector reduce initial' => [$local . '$v->reduce(fn(int $a, int $b): int => $a, ""); }', 'matching std::func'];
+        yield 'vector reduce result' => [$local . '$v->reduce(fn(int $a, int $b): string => "", 1); }', 'return type'];
+        yield 'sort comparator' => [$local . '$v->sort(fn(int $a, int $b): bool => $a < $b); }', 'return type'];
+        yield 'sort arity' => [$local . '$v->sort(fn(int $x): int => $x); }', 'matching std::func'];
+        yield 'map cannot reverse' => [$map . '$m->reverse(); }', 'requires std::vector'];
+        yield 'array cannot swap remove' => ['function f(std::array<int,3> $a) { $a->swapRemove(0); }', 'requires std::vector'];
+        yield 'matrix slicing' => ['function f(std::array<int,[2,2]> $a) { $rows = $a->slice(1); }', 'one-dimensional'];
+        yield 'typed map result' => [$local . '$r = $v->map(fn(int $n): string => "x"); $r->push(1); }', 'value must have type'];
+        yield 'typed filter result' => ['function take(std::vector<int> $v) {} function f(std::vector<uint16> $v) { take($v->filter(fn(int $x): bool => true)); }', 'matching std container'];
+        $bytes = 'function f(std::vector<uint8> $v) { ';
+        yield 'inline varint' => ['use varint_types; ' . $bytes . '$v->map(fn(uint8 $n): uint8 => $n); }', 'require native scalar arithmetic'];
+        yield 'map fusion key width' => ['function f(std::map<uint16, uint8> $m) { $m->keys()->map(fn(uint8 $k): int => $k); }', 'must match container element storage'];
+        yield 'map fusion bad projection arity' => ['function f(std::orderedMap<int, int> $m) { $m->values(1)->count(); }', 'positional argument'];
+        yield 'projection slice wrong offset' => ['function f(std::orderedMap<string, int> $m) { $m->keys()->slice("a")->count(); }', 'key must have type'];
+        yield 'projection slice wrong width' => ['function f(std::map<uint16, uint8> $m) { $m->keys()->slice(1)->map(fn(uint8 $n): int => $n); }', 'must match container element storage'];
+        yield 'fusion slice wrong length' => [$bytes . '$v->slice(0, true)->count(); }', 'key must have type'];
+        yield 'fusion slice missing offset' => [$bytes . '$v->slice()->first(); }', 'positional argument'];
+        yield 'fusion wrong lookup index' => [$bytes . '$v->filter(fn(uint8 $x): bool => true)->keyExists("1"); }', 'key must have type'];
+        yield 'fusion wrong lookup default' => [$bytes . '$v->map(fn(uint8 $x): bool => true)->getOrDefault(0, 1); }', 'value must have type'];
+        yield 'unused map wrong width' => [$bytes . '$v->map(fn(uint16 $x): uint8 => $x + 1)->count(); }', 'must match container element storage'];
+        yield 'unused chain wrong type' => [$bytes . '$v->map(fn(uint8 $x): bool => true)->map(fn(int $n): int => 1)->isEmpty(); }', 'matching std::func'];
+        yield 'fusion wrong index needle' => [$bytes . '$v->map(fn(uint8 $x): bool => $x > 0)->indexOf("yes"); }', 'value must have type'];
+        yield 'fusion wrong query width' => [$bytes . '$v->filter(fn(uint16 $x): bool => true)->first(); }', 'must match container element storage'];
+        yield 'fusion reduce element storage' => [$bytes . '$v->map(fn(uint8 $x): uint16 => $x)->reduce(fn(int $s, uint8 $x): int => $s + $x, 0); }', 'must match container element storage'];
+        yield 'fusion reduce accumulator' => [$bytes . '$v->filter(fn(uint8 $x): bool => true)->reduce(fn(uint8 $s, uint8 $x): uint16 => $s + $x, 0); }', 'accumulator and return storage'];
+        yield 'fusion storage boundary' => [$bytes . '$v->map(fn(uint8 $x): uint16 => $x)->filter(fn(uint8 $x): bool => true); }', 'must match container element storage'];
+        yield 'fusion invalid inner predicate' => [$bytes . '$v->filter(fn(uint8 $x): int => $x)->map(fn(int $x): int => $x); }', 'return type'];
+        yield 'fusion invalid inner arity' => [$bytes . '$v->filter(fn(uint8 $x): bool => true, 2)->map(fn(int $x): int => $x); }', 'positional argument'];
+        yield 'inline signedness' => [$bytes . '$a = $v->map(fn(int8 $x): int => $x); }', 'must match container element storage'];
+        yield 'inline width mismatch' => [$bytes . '$v->sort(fn(uint8 $a, uint16 $b): int => $a <=> $b); }', 'must match container element storage'];
+        yield 'inline ordinary int' => [$local . '$a = $v->filter(fn(uint8 $x): bool => true); }', 'must match container element storage'];
+        yield 'inline composite' => [$bytes . '$a = $v->map(fn(?uint8 $x): int => 1); }', 'nullable or composite'];
+        yield 'inline sort result' => [$bytes . '$v->sort(fn(uint8 $a, uint8 $b): int8 => $a <=> $b); }', 'fixed-width return type'];
+        yield 'inline accumulator' => [$bytes . '$v->reduce(fn(uint16 $a, uint8 $b): uint8 => $a + $b, 0); }', 'accumulator and return storage'];
+        yield 'inline reference' => [$bytes . '$i = 0; $a = $v->map(function(uint8 $n) use (&$i): int { return $n + $i; }); }', 'require direct inlining'];
+        yield 'inline this' => ['class C { public int $n = 1; public function f(std::vector<uint8> $v) { $a = $v->map(fn(uint8 $x): int => $x + $this->n); } }', 'require direct inlining'];
+        yield 'inline list' => ['function f(std::list<int> $v) { $v->map(fn(int $x): uint8 => $x); }', 'require a C++ Std container'];
+        yield 'inline dict' => ['function f(std::dict<string,int> $v) { $v->map(fn(int $x): uint8 => $x); }', 'require a C++ Std container'];
+        yield 'inline wrong return' => [$bytes . '$a = $v->map(fn(uint8 $x): uint16 => "bad"); }', 'closure return'];
+        yield 'inline unrelated method' => ['function f($obj) { $obj->map(fn(uint8 $x): int => $x); }', 'require a C++ Std container'];
+        yield 'inline stored closure' => [$bytes . '$fn = fn(uint8 $x): int => $x; $a = $v->map($fn); }', 'only allowed'];
+        yield 'inline typed result' => ['function take(std::vector<int> $v) {} ' . $bytes . 'take($v->map(fn(uint8 $x): uint8 => $x)); }', 'matching std container'];
+        yield 'inline thread input' => ['function f() { $t = std::thread(fn(uint8 $x): int => $x, 1); }', 'only allowed'];
+        yield 'inline thread output' => ['function f() { $t = std::thread(fn(): float32 => 1.0); }', 'only allowed'];
+        yield 'algorithm callable' => ['function f(std::vector<int> $v, callable $cb) { $a = $v->map($cb); }', 'matching std::func'];
+        yield 'algorithm invokable' => ['class Inv { public function __invoke(int $x): int { return $x; } } ' . $local . '$a = $v->map(new Inv()); }', 'matching std::func'];
+        yield 'wrong contains value' => [$local . '$v->contains("1"); }', 'value must have type'];
+        yield 'wrong fallback' => [$local . '$v->getOrDefault(0, "1"); }', 'value must have type'];
+        yield 'wrong list fallback' => ['function f(std::list<int> $v) { $v->getOrDefault(0, "a"); }', 'value must have type'];
+        yield 'wrong keyExists key' => ['function f(std::map<uint8,int> $v) { $v->keyExists("a"); }', 'key must have type'];
+        yield 'wrong remove index' => [$local . '$v->remove("1"); }', 'key must have type'];
+        yield 'wrong row shape' => ['function f(std::array<int,[2,3]> $m) { $row = std::array<int,2>(); $m->contains($row); }', 'matching array row'];
+        yield 'typed copy' => [$local . '$copy = $v->copy(); $copy[] = "s"; }', 'value must have type'];
+        yield 'typed list copy' => ['function f(std::list<int> $v) { $copy = $v->copy(); $copy[] = "s"; }', 'value must have type'];
+        $native = '#[Native] class A {} #[Native] class B {} function f(std::vector<A> $items) { ';
+        yield 'native sort needs comparator' => [$native . '$items->sort(); }', 'requires a comparator'];
+        yield 'native filter wrong class' => [$native . '$items->filter(fn(B $b): bool => true); }', 'parameter class'];
+        yield 'native slice cannot escape' => [$native . '$x = std::any($items->slice(0)); }', 'Native'];
+        yield 'native map cannot escape' => [$native . '$x = std::any($items->map(fn(A $a): A => $a)); }', 'Native'];
+        yield 'wrong native push' => [$native . '$items->push(new B()); }', 'native class'];
+        yield 'wrong native fill' => [$native . '$items->fill(new B()); }', 'native class'];
+        yield 'wrong native insert' => [$native . '$items->insert(0, new B()); }', 'native class'];
+        yield 'wrong native needle' => [$native . '$items->contains(new B()); }', 'native class'];
+        yield 'wrong native default' => [$native . '$items->getOrDefault(0, new B()); }', 'native class'];
+        yield 'native copy cannot escape' => [$native . '$x = std::any($items->copy()); }', 'Native'];
+        yield 'foreach dict index' => ['function f(array $raw) { $d = std::dict<string,int>(); foreach ($raw as $d[0]) {} }', 'key must have type'];
+        yield 'foreach dict key target' => ['function f(array $raw) { $d = std::dict<int,int>(); foreach ($raw as $d["x"] => $v) {} }', 'key must have type'];
+        yield 'foreach typed source' => ['function f(std::list<int> $src) { $d = std::list<string>(); foreach ($src as $d[]) {} }', 'value must have type'];
+        yield 'property literal' => ['class A { public std::list<int> $v = []; } function f(A $a) { $a->v = ["a"]; }', 'declared element type'];
+        yield 'property unset' => ['class A { public std::list<int> $v = []; } function f(A $a) { unset($a->v); }', 'bindings cannot be unset'];
+        foreach (['list<int>' => 'list<string>', 'dict<string,int>' => 'dict<int,int>',
+            'vector<int>' => 'vector<float>', 'array<int,2>' => 'array<int,3>'] as $parent => $child) {
+            yield "property $parent" => ['class A { public std::' . $parent . ' $v; } class B extends A { public std::' . $child . ' $v; }', 'must be compatible'];
+        }
+        $takes = 'function take(std::vector<int> $v) {} ';
+        foreach (['std::vector<string>()', 'std::array<int,2>()', 'v: std::vector<float>()', '123', 'null', '[]',
+            '$s', '$ok ? $s : $raw', 'match ($ok) { true => $raw, false => $s }'] as $expr) {
+            yield "argument $expr" => [$takes . 'function f(bool $ok, $raw) { $s = std::vector<string>(); take(' . $expr . '); }', 'matching std container'];
+        }
+        yield 'wrong return as argument' => [$takes . 'function g(): std::vector<float> { return std::vector<float>(); } function f() { take(g()); }', 'matching std container'];
+        yield 'wrong method argument' => ['final class C { public function run(std::vector<int> $v) {} } function f(C $c) { $c->run(std::vector<string>()); }', 'matching std container'];
+        yield 'wrong constructor argument' => ['class C { public function __construct(std::vector<int> $v) {} } function f() { new C(std::vector<string>()); }', 'matching std container'];
+        yield 'wrong shape' => ['function take(std::array<int,[2,3]> $m) {} function f() { take(std::array<int,[3,2]>()); }', 'matching std container'];
+        yield 'wrong class' => ['class A {} class B extends A {} function take(std::map<int,A> $m) {} function f() { take(std::map<int,B>()); }', 'matching std container'];
+        yield 'wrong recovery' => [$local . '$r = $v->toStdVector<string>(); }', 'matching std container'];
+        yield 'wrong local result' => ['function f() { $fn = function(int $x) { $n = 1; return $n; }; $fn = fn(string $s) => $s; }', 'matching callback'];
+        yield 'match type' => ['function f(int $n) { $cb = match ($n) { 0 => fn(int $i) => $i, default => fn(int $j) => $j }; $cb("s"); }', 'argument type'];
+        yield 'if type' => ['function f(bool $ok) { if ($ok) $cb = fn(int $i) => $i; else $cb = fn(string $s) => $s; }', 'matching callback'];
+        yield 'immediate call' => ['function f() { (fn(int $x) => $x)("str"); }', 'argument type'];
+        yield 'manual signature' => ['function f(#[\TypePhp\Internal\StdSignature("int","int")] callable $cb) {}', 'generic syntax'];
+        yield 'manual container' => ['function f(#[\TypePhp\Internal\StdContainer("vector", Type::Int)] $v) {}', 'generic syntax'];
+        yield 'nested exit' => ['function f(int $v): std::list<int> { switch ($v) { default: while (true) { break 2; } return std::list<int>(); } }', 'All normal paths'];
+        yield 'do break' => ['function f(bool $ok): std::list<int> { do { if ($ok) break; return std::list<int>(); } while ($ok); }', 'All normal paths'];
         yield 'shape' => ['function f() { $a = std::array<int,[2,3]>([[1,2],[3,4]]); }', 'declared dimensions'];
         yield 'overflow' => ['function f() { $a = std::array<int,[9223372036854775807,2]>(); }', 'too large'];
         yield 'key type' => ['function f() { $a = std::map<string,int>([3 => 4]); }', 'initializer keys'];
@@ -140,15 +1216,127 @@ PHP, function (CompilerTest $compiler, string $file): void {
             yield "legacy $kind property" => ['class C { #[Std' . $kind . '] public $x; }', 'has been removed'];
         }
         yield 'legacy attribute alias' => ['use StdVector as V; function f(#[V] $x) {}', 'has been removed'];
-        yield 'unpacked box type' => ['function f($x, $args) { $v = $x->toStdVector(...$args); }', 'positional type arguments'];
-        yield 'named box type' => ['function f($x) { $v = $x->toStdMap(key: Type::Str, value: Type::Int); }', 'positional type arguments'];
+        yield 'invalid recovery key' => ['function f($x) { $v = $x->toStdMap<float, int>(); }', 'int or string'];
+        yield 'runtime type constant' => ['function f() { echo Type::Int; }', 'compile-time attributes'];
+        yield 'imported runtime type constant' => ['namespace App; use Type as T; function f() { echo T::String; }', 'compile-time attributes'];
+        yield 'invalid dict key' => ['function f($x) { $v = $x->toStdDict<bool, int>(); }', 'int or string'];
+        yield 'standalone box conversion' => ['function f($x) { $x->toStdVector<int>(); }', 'top-level'];
+        yield 'nested box conversion' => ['function f($x) { if ($x) { $v = $x->toStdVector<int>(); } }', 'top-level'];
         yield 'wrong return' => ['function f(): std::array<int,[2,3]> { return std::array<int,[3,2]>(); }', 'matching'];
         yield 'missing return' => ['function f(bool $v): std::vector<int> { if ($v) { return std::vector<int>(); } }', 'All normal paths'];
         yield 'wrong PHP array' => ['function f(): std::list<int> { return std::dict<int,int>(); }', 'identical'];
         yield 'native escape' => ['#[Native] class Item {} function f(): std::vector<Item> { return std::vector<Item>(); }', 'GC root'];
+        $items = '#[Native] class Item {} #[Native] function items(): std::vector<Item> { return std::vector<Item>(); } ';
+        yield 'native return element' => [$items . '#[Native] class Child extends Item {}
+            #[Native] function f(std::vector<Child> $v): std::vector<Item> { return $v; }', 'matching'];
+        yield 'native return dimensions' => [$items . '#[Native] function f(std::array<Item, [2]> $a): std::array<Item, [3]> { return $a; }', 'matching'];
+        yield 'native return kind' => [$items . '#[Native] function f(): std::orderedMap<int, Item> { return items(); }', 'matching'];
+        yield 'native return mixed' => [$items . '#[Native] function f(mixed $v): std::vector<Item> { return $v; }', 'matching'];
+        yield 'native return Zend method' => [$items . 'class Z { function f(): std::vector<Item> { return items(); } }', 'GC root'];
+        yield 'native result to mixed' => [$items . 'function f(): mixed { return items(); }', 'typed destination'];
+        yield 'native result to any' => [$items . 'function f() { $v = items(); std::any($v); }', 'boundary'];
+        yield 'native result direct any' => [$items . 'function f() { std::any(items()); }', 'typed destination'];
+        yield 'native result method any' => [$items . 'function f() { $v = items(); $v->toAny(); }', 'boundary'];
+        yield 'native result global' => [$items . 'function f() { global $v; $v = items(); }', 'top-level local'];
+        yield 'native result missing return' => [$items . '#[Native] function f(bool $b): std::vector<Item> { if ($b) { return items(); } }', 'All normal paths'];
+        $native = '#[Native] class N {} ';
+        $slot = $native . '#[Native] class H { public std::func<(N): N> $fn; } ';
+        yield 'Zend property Native input' => ['class H { public std::func<(N): int> $fn; } ' . $native, 'Zend class boundary'];
+        yield 'Zend static Native result' => [$native . 'class H { public static std::func<(): N> $fn; }', 'Zend class boundary'];
+        yield 'Zend method Native input' => [$native . 'class H { function f(std::func<(N): int> $cb) {} }', 'Zend class boundary'];
+        yield 'Zend method Native result' => [$native . 'class H { function f(): std::func<(): N> { return fn(): N => new N(); } }', 'Zend class boundary'];
+        yield 'native erased recovery' => [$native . 'function f(mixed $v) { $cb = $v->toStdFunc<(N): int>(); }', 'cannot recover'];
+        yield 'native erased assignment' => [$slot . 'function f(H $h, mixed $v) { $h->fn = $v; }', 'matching callback'];
+        yield 'native class mismatch' => [$slot . 'class Z {} function f(H $h) { $h->fn = fn(Z $v): Z => $v; }', 'matching callback'];
+        yield 'native return mismatch' => [$slot . 'class Z {} function f(H $h) { $h->fn = fn(N $v): N => new Z(); }', 'return type'];
+        yield 'native callback mixed argument' => [$slot . 'function f(H $h, mixed $v) { ($h->fn)($v); }', 'argument type'];
+        yield 'native callback property in array' => [$slot . 'function f(H $h) { $a = [$h->fn]; }', 'Zend boundary'];
+        yield 'native callback local in array' => [$slot . 'function f(H $h) { $fn = $h->fn; $a = [$fn]; }', 'Zend boundary'];
+        yield 'native callback passed to Zend' => [$slot . 'function f(H $h) { $fn = $h->fn; var_dump($fn); }', 'Zend boundary'];
+        yield 'native callback stored in mixed' => [$slot . 'function f(H $h, mixed $v) { $fn = $h->fn; $v = $fn; }', 'Zend boundary'];
+        yield 'native callback appended to array' => [$slot . 'function f(H $h) { $fn = $h->fn; $v = []; $v[] = $fn; }', 'Zend boundary'];
+        yield 'native callback to Zend dynamic property' => [$slot . 'function f(H $h, object $z, string $key) { $z->$key = $h->fn; }', 'Zend boundary'];
+        yield 'native callback via mixed' => [$slot . 'function g(mixed $v) {} function f(H $h) { $fn = $h->fn; g($fn); }', 'Zend boundary'];
+        yield 'native callback factory via mixed' => [$native . 'function g(): std::func<(): N> { return fn(): N => new N(); } function f(): mixed { return g(); }', 'Zend boundary'];
+        yield 'native callback captures native object' => [$slot . 'function f(H $h, N $x) { $h->fn = fn(N $v): N => $x; }', 'by-value captures'];
+        $classes = 'class A {} class B {} class H { public std::func<(A): A> $fn; } ';
+        yield 'class parameter mismatch' => [$classes . 'function f(H $h) { $h->fn = fn(B $b): A => new A(); }', 'matching callback'];
+        yield 'class result mismatch' => [$classes . 'function f(H $h) { $h->fn = fn(A $a): B => new B(); }', 'matching callback'];
+        yield 'class argument mismatch' => [$classes . 'function f(H $h) { ($h->fn)(new B()); }', 'argument type'];
         yield 'callback argument' => ['function f(std::func<(int): int> $cb) { $cb("x"); }', 'argument type'];
+        $holder = 'class H { public std::func<(int): int> $fn; public static std::func<(int): int> $slot; } ';
+        foreach (['zend' => '', 'native' => '#[Native] '] as $model => $prefix) {
+            $source = $prefix . $holder . 'function f(H $h) { ';
+            yield "$model callback assignment" => [$source . '$h->fn = fn(string $x): int => 1; }', 'matching callback'];
+            yield "$model static callback result" => [$source . 'H::$slot = fn(int $n): string => "hi"; }', 'matching callback'];
+            yield "$model callback reference mismatch" => [$source . '$h->fn = fn(int &$x): int => $x; }', 'matching callback'];
+            yield "$model callback read" => [$source . '$fn = $h->fn; $fn("s"); }', 'argument type'];
+            yield "$model callback call" => [$source . '($h->fn)(); }', 'argument count'];
+            yield "$model static callback call" => [$source . '(H::$slot)("x"); }', 'argument type'];
+            yield "$model callback compound" => [$source . '$h->fn += 1; }', 'std::func'];
+            yield "$model callback alias" => [$source . '$alias =& $h->fn; }', 'std::func'];
+            yield "$model invalid property" => [$source . '$h->fn = 123; }', 'anonymous Closure'];
+        }
+        yield 'native computed callback property' => ['#[Native] ' . $holder
+            . 'function f(H $h, string $name) { $h->$name = fn(int $n): int => $n; }', 'Dynamic native object property'];
+        yield 'callback property inheritance' => [$holder . 'class Child extends H { public std::func<(int): bool> $fn; }', 'compatible'];
+        yield 'callback property erasure' => [$holder . 'class Child extends H { public Closure $fn; }', 'compatible'];
+        yield 'callback property default' => ['class H { public std::func<(): int> $fn = null; }', 'by assignment'];
+        yield 'map callback read' => [$holder . 'function f(std::map<int, H> $map) { ($map[1]->fn)("x"); }', 'argument type'];
         yield 'callback count' => ['function f(std::func<(): void> $cb) { $cb(1); }', 'argument count'];
         yield 'callback mismatch' => ['function f(std::func<(int): int> $cb) {} function g() { f(fn(int $n): string => "x"); }', 'matching callback'];
+        yield 'missing reference' => ['function f(std::func<(int &): int> $cb) {} function g() { f(fn(int $n): int => $n); }', 'matching callback'];
+        yield 'unexpected reference' => ['function f(std::func<(int): int> $cb) {} function g() { f(fn(int &$n): int => $n); }', 'matching callback'];
+        yield 'forwarded reference' => ['function f(std::func<(int &): void> $cb) {} function g(std::func<(int): void> $cb) { f($cb); }', 'matching callback'];
+        yield 'named reference' => ['function f(std::func<(int): void> $cb) {} function g(int &$n): void {} function h() { f(g(...)); }', 'matching callback'];
+        yield 'literal reference' => ['function f(std::func<(int &): void> $cb) { $cb(1); }', 'writable'];
+        yield 'temporary reference' => ['function f(std::func<(int &): void> $cb, int $n) { $cb($n + 1); }', 'writable'];
+        yield 'wrong reference type' => ['function f(std::func<(int &): void> $cb, string $s) { $cb($s); }', 'argument type'];
+        yield 'object reference' => ['function f(std::func<(object &): void> $cb) {}', 'cannot take a reference'];
+        foreach (['Stream', 'Box', 'User', 'bigint', 'decimal', 'void'] as $type) {
+            yield "$type reference" => ['function f(std::func<(' . $type . ' &): void> $cb) {}', 'Unsupported std::func type'];
+        }
+        yield 'object to mixed reference' => ['function f(std::func<(mixed &): void> $cb, object $v) { $cb($v); }', 'cannot take a reference'];
+        yield 'stream to mixed reference' => ['function f(std::func<(mixed &): void> $cb) { $v = fopen(__FILE__, "r"); $cb($v); }', 'cannot take a reference'];
+        yield 'object property to mixed reference' => ['class C { public object $item; } function f(std::func<(mixed &): void> $cb, C $v) { $cb($v->item); }', 'cannot take a reference'];
+        yield 'box property to mixed reference' => ['class C { public std::vector<int> $items; } function f(std::func<(mixed &): void> $cb, C $v) { $cb($v->items); }', 'Std containers cannot be passed by reference'];
+        yield 'async reference callback' => ['function f(std::func<(int &): void> $cb, int $v) { async $cb($v); }', 'async does not support reference arguments'];
+        yield 'container to mixed reference' => ['function f(std::func<(mixed &): void> $cb) { $v = std::vector<int>(); $cb($v); }', 'cannot be passed by reference'];
+        yield 'typed array reference' => ['function f(std::func<(array &): void> $cb) { $v = std::list<int>(); $cb($v); }', 'Typed arrays'];
+        yield 'readonly reference' => ['class C { public readonly int $v; } function f(std::func<(int &): void> $cb, C $v) { $cb($v->v); }', 'readonly'];
+        yield 'explicit reference' => ['function f(std::func<(mixed): void> $cb, int $x) { $cb(std::ref($x)); }', 'explicit reference'];
+        yield 'named function' => ['function f(std::func<(int): int> $cb) {} function g(int $x): int {return $x;} function h() { f(g(...)); }', 'matching callback'];
+        yield 'local count' => ['function f() { $fn = function(int $a, string $b) {}; $fn = function(int $a) {}; }', 'matching callback'];
+        yield 'parameter reassignment' => ['function f(std::func<(int): int> $fn) { $fn = fn(string $s) => 42; }', 'matching callback'];
+        yield 'local reference' => ['function f() { $fn = function(int &$a) {}; $fn = function(int $b) {}; }', 'matching callback'];
+        yield 'local return' => ['function f() { $fn = fn(int $a) => $a; $fn = fn(int $x) => (string) $x; }', 'matching callback'];
+        yield 'local call' => ['function f() { $fn = fn(int $a) => $a; $fn("bad"); }', 'argument type'];
+        yield 'return signature' => ['function f(): std::func<(int): int> { return fn(string $s) => 3; }', 'matching callback'];
+        yield 'missing callback return' => ['function f(bool $ok): std::func<(): int> { if ($ok) return fn() => 1; }', 'All normal paths'];
+        yield 'implicit dynamic' => ['function f(std::func<(int): int> $cb) {} function g() { $x = fn($n) => $n; f($x); }', 'matching callback'];
+        yield 'partial return' => ['function f(std::func<(int): int> $cb) {} function g() { f(function ($n) { if ($n) return 1; }); }', 'matching callback'];
+        yield 'mixed results' => ['function f(std::func<(int): int> $cb) {} function g() { f(function ($n) { if ($n) return 1; return "x"; }); }', 'matching callback'];
+        yield 'known conversion' => ['function f() { $fn = fn(int $a) => $a; $g = $fn->toStdFunc<(string): int>(); }', 'matching callback'];
+        yield 'non closure conversion' => ['function f() { $x = 123; $fn = $x->toStdFunc<(): void>(); }', 'anonymous Closure'];
+        yield 'object ref conversion' => ['function f($x) { $fn = $x->toStdFunc<(object &): void>(); }', 'cannot take a reference'];
+        yield 'returned call' => ['function f(): std::func<(int): int> {return fn($n) => $n;} function g() { f()("x"); }', 'argument type'];
+        yield 'converted call' => ['function f($x) { $x->toStdFunc<(int): int>()("x"); }', 'argument type'];
+        yield 'callback unset' => ['function f() { $cb = fn() => 4; unset($cb); }', 'Cannot unset'];
+        yield 'captured signature' => ['function f() { $fn = fn(int $v) => $v; $wrapper = fn() => $fn("bad"); $wrapper(); }', 'argument type'];
+        yield 'aliased callback' => ['function f() { $fn = fn() => 1; $alias =& $fn; }', 'std::func'];
+        yield 'foreach target' => ['function f(array $a) { $fn = fn() => 1; foreach ($a as $fn) {} }', 'std::func'];
+        yield 'ternary mismatch' => ['function f(bool $ok) { $fn = $ok ? fn(int $v) => $v : fn(string $s) => $s; }', 'matching callback'];
+        yield 'erased signature' => ['function f(std::func<(): int> $cb) {} function g() { $arr = [fn() => 1]; f($arr[0]); }', 'matching callback'];
+        yield 'callback variable to named' => ['function f() { $fn = fn(int $n) => $n; $fn = abs(...); }', 'matching callback'];
+        yield 'conversion from named' => ['function f() { $fn = abs(...)->toStdFunc<(int): int>(); }', 'anonymous Closure'];
+        yield 'illegal void return' => ['function f() { $fn = function (): void { return 42; }; }', 'void'];
+        yield 'illegal void arrow' => ['function f() { $fn = fn(): void => 42; }', 'void'];
+        yield 'bare return' => ['function f() { $fn = function (): mixed { return; }; }', 'return'];
+        yield 'loop break' => ['function f() { $fn = function (int $n): int { while (true) { if ($n) break; return 1; } }; }', 'return'];
+        yield 'switch break' => ['function f() { $fn = function (int $n): int { switch ($n) { case 0: break; default: return 1; } }; }', 'return'];
+        yield 'declared mismatch' => ['function f() { $fn = fn(int $v): int => "bad"; }', 'closure return'];
+        yield 'incomplete result' => ['function f() { $fn = function (int $x): int { if ($x) return $x; }; }', 'return'];
+        yield 'object not closure' => ['function f() { $x = new stdClass(); $cb = $x->toStdFunc<(): void>(); }', 'anonymous Closure'];
         yield 'dynamic' => ['function f(std::func<(): void> $cb) {} function g($cb) { f($cb); }', 'matching callback'];
     }
 }

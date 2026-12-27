@@ -25,6 +25,99 @@ use TypePhp\Generator\Symbol;
 
 trait PropertyAccessTrait
 {
+    /** Only the offset is invariant. PHPX checks the object and array on every access. */
+    private function arrayPropertyIndexSite(Expr\ArrayDimFetch $expr): ?string
+    {
+        $property = $expr->var;
+        if (!$this->context->inContinuableLoop || $this->debug || $this->isWasiTarget()
+            || $this->context->inClosure || $this->functionDef?->generator || !$this->allowLocalClassEntryHoisting
+            || !$expr->dim instanceof Node\Scalar\Int_ || !$this->isNativeIntegerValue($expr->dim)
+            || !$property instanceof Expr\PropertyFetch || !$property->name instanceof Node\Identifier
+            || !$property->var instanceof Expr\Variable || !$this->isPureCompositionValue($property->var, Type::OBJECT)
+            || $this->context->getMaterializedExpression($expr) !== null
+            || $this->context->getMaterializedExpression($property) !== null
+            || $this->context->getMaterializedExpression($property->var) !== null) {
+            return null;
+        }
+        $class = $this->detectClassOfExpr($property->var);
+        if (!$this->hasClass($class) || $this->isNativeObjectClass($class)) {
+            return null;
+        }
+        $field = $this->findReadablePropertyDefinition($property);
+        if (!$field || !$field->isPublic() || $field->isStatic() || $field->isReadonly()
+            || $field->isPrivateSet() || $field->isProtectedSet() || $field->virtual || $field->nullable
+            || $field->getter !== null || $field->setter !== null || $field->typedArray || $field->type !== Type::ARRAY) {
+            return null;
+        }
+        $offset = $this->getPropertyOffset($class, $property->name->toString());
+        if (!isset($this->context->loopPropertyOffsets[$offset])) {
+            $slot = $this->addTmpVar('const uint32_t');
+            $this->context->localVarInitializers[$slot] = $offset;
+            $this->context->loopPropertyOffsets[$offset] = $slot;
+        }
+        return $this->parseIdentifier($property->var) . ', ' . $this->getLocalClassEntryPtr($class)
+            . ', ' . $this->context->loopPropertyOffsets[$offset];
+    }
+
+    /** @return array{string, string}|null */
+    private function integerPropertyArraySite(Expr\PropertyFetch $expr): ?array
+    {
+        $item = $expr->var;
+        if ($this->class || $this->debug || $this->isWasiTarget() || $this->noLiteralStrings
+            || !$this->context->inContinuableLoop || !$expr->name instanceof Node\Identifier
+            || !$item instanceof Expr\ArrayDimFetch || !$item->var instanceof Expr\Variable
+            || !$item->dim || !$this->isPureNativeIntegerExpression($item->dim)
+            || $this->context->getMaterializedExpression($expr) !== null
+            || $this->context->getMaterializedExpression($item) !== null
+            || $this->context->getMaterializedExpression($item->var) !== null
+            || !$this->isPureCompositionValue($item->var, Type::ARRAY)
+            || $this->getTypedArrayAccessDefinition($item) !== null || $this->detectClassOfExpr($item) !== ''
+            || ($cache = $this->localLoopCallCache('php::IntegerPropertyCache')) === null) {
+            return null;
+        }
+        return [$cache, $this->parseIdentifier($item->var) . ', ' . $this->parseIdentifier($item->dim)
+            . ', ' . $this->getLiteralString($expr->name->toString())];
+    }
+
+    /** @return array{string, string, string}|null */
+    private function integerPropertySite(Expr\PropertyFetch $expr, bool $read = false): ?array
+    {
+        if ($this->class || $this->isWasiTarget() || !$this->context->inContinuableLoop || $this->debug
+            || !$expr->var instanceof Expr\Variable || !is_string($expr->var->name)
+            || $this->context->getMaterializedExpression($expr) !== null
+            || $this->context->getMaterializedExpression($expr->name) !== null
+            || $this->context->getMaterializedExpression($expr->var) !== null) {
+            return null;
+        }
+        if ($expr->name instanceof Node\Identifier) {
+            $field = $this->getNativePropertyDef($expr);
+            if ($this->noLiteralStrings || (!$field && $this->propertyProbeReceiver($expr) === null)) {
+                return null;
+            }
+            // Unknown receivers use the same checked offset lookup. A readonly
+            // slot may be read after initialization, never written directly.
+            if ($field && (!$field->isPublic() || $field->isStatic() || $field->nullable
+                || $field->type !== Type::INT || $field->getter !== null || $field->setter !== null
+                || $field->virtual || ($field->isReadonly() ? !$read : $this->getNativePropertyVar($expr) !== null))) {
+                return null;
+            }
+            $member = $this->getLiteralString($expr->name->toString());
+        } elseif ($expr->name instanceof Expr\Variable && $this->isPureCompositionValue($expr->name, Type::STR)
+            && $this->context->getConstantLiteral($expr->name->name) === null) {
+            $member = $this->parseIdentifier($expr->name);
+        } else {
+            return null;
+        }
+        $object = $this->parseIdentifier($expr->var);
+        if (!$this->hasLocalVar($object) || $this->isNativeObjectVar($object)
+            || $this->hasScopeGlobalVar($object) || $this->hasStaticVar($object)
+            || !in_array($this->getRawVarType($object), [Type::OBJECT, Type::VAR], true)
+            || ($cache = $this->localLoopCallCache('php::IntegerPropertyCache')) === null) {
+            return null;
+        }
+        return [$cache, $object, $member];
+    }
+
     private function propertyProbeReceiver(NodeAbstract $expr): ?string
     {
         if (!$expr instanceof Expr\PropertyFetch || !$expr->name instanceof Node\Identifier
@@ -49,9 +142,13 @@ trait PropertyAccessTrait
         if ($receiver === null) {
             return null;
         }
+        return $receiver . ', ' . $this->propertyProbeMember($expr->name);
+    }
+
+    private function propertyProbeMember(Node\Identifier $name): string
+    {
         $cache = $this->localLoopCallCache('php::PropertyCacheSlot') ?? $this->getPropertyAccessCache();
-        $scope = $this->getLexicalPropertyScope();
-        return $receiver . ', ' . $this->getLiteralString($expr->name->toString()) . ', ' . $scope . ', ' . $cache;
+        return $this->getLiteralString($name->toString()) . ', ' . $this->getLexicalPropertyScope() . ', ' . $cache;
     }
 
     private function emitDeclaredScalarPropertyWrite(Expr $left, Expr $right, string $value, PropertyDef $property): ?string
@@ -95,6 +192,7 @@ trait PropertyAccessTrait
         Expr\PropertyFetch $expr,
         string $object,
         string $magicMethod,
+        bool $integerWrite = false,
     ): ?array {
         if (!$this->isIdExpr($expr->name)
             || !$this->isVarExpr($expr->var)
@@ -139,9 +237,19 @@ trait PropertyAccessTrait
 
         $method = $classDef->getMethod($magicMethod);
         if ($method->functionDef === null
-            || ($magicMethod === '__get' && $method->functionDef->returnsByRef)
+            || $method->functionDef->returnsByRef
         ) {
             return null;
+        }
+        if ($magicMethod === '__set') {
+            // Direct calls bypass the Zend parameter binder. A typed setter
+            // needs a proven matching operand even for an exact receiver.
+            $argument = $method->functionDef->argInfoList[1] ?? null;
+            if (!$argument || $argument->byRef || $argument->variadic
+                || !(($argument->type === Type::VAR && ($argument->undeclared || $argument->explicitMixed))
+                    || ($integerWrite && $argument->type === Type::INT))) {
+                return null;
+            }
         }
         $nativeFunction = $this->getNativeName(
             $magicMethod,
@@ -152,10 +260,33 @@ trait PropertyAccessTrait
             return null;
         }
 
+        $this->recordSymbolUse($this->file, $this->getNativeFunctionDependencySymbol($nativeFunction));
         return [
             'function' => self::PREFIX . $nativeFunction,
             'classEntry' => $this->getLocalClassEntryPtr($exactClass),
         ];
+    }
+
+    private function directMagicIsset(Expr\PropertyFetch $expr): ?string
+    {
+        if ($this->isWasiTarget() || $this->classDef?->trait || !$expr->var instanceof Expr\Variable
+            || !is_string($expr->var->name) || $this->isSuperGlobal($expr->var->name)
+            || $this->context->getMaterializedExpression($expr) !== null
+            || $this->context->getMaterializedExpression($expr->var) !== null) {
+            return null;
+        }
+        $object = $this->parseIdentifier($expr->var);
+        if (!$this->hasVar($object) || $this->isNativeObjectVar($object)) {
+            return null;
+        }
+        $direct = $this->resolveDirectMagicPropertyAccess($expr, $object, '__isset');
+        if ($direct === null) {
+            return null;
+        }
+        $cache = $this->localLoopCallCache('php::PropertyCacheSlot') ?? $this->getPropertyAccessCache();
+        return 'typephp_isset_magic_property_direct(' . $object . ', ' . $this->getLiteralString($expr->name->name)
+            . ', ' . $direct['classEntry'] . ', ' . $this->getLexicalPropertyScope() . ', ' . $cache
+            . ', ' . $direct['function'] . ')';
     }
 
     protected function usesTraitPropertyScope(string $object): bool
@@ -303,16 +434,25 @@ trait PropertyAccessTrait
         );
     }
 
-    protected function emitDynamicPropertyFetchWrite(Expr\PropertyFetch $expr, string $value, ?PropertyWriteTarget $target = null): string
-    {
+    protected function emitDynamicPropertyFetchWrite(
+        Expr\PropertyFetch $expr,
+        string $value,
+        ?PropertyWriteTarget $target = null,
+        bool $integerWrite = false,
+    ): string {
         $cache = $this->isIdExpr($expr->name) && !$this->isNativePropertyAccess($expr)
             ? ($this->localLoopCallCache('php::PropertyCacheSlot') ?? $this->getPropertyAccessCache())
             : null;
         $object = $this->canEmitDynamicPropertyTarget($target)
             ? $target->getDynamicObjectExpr()
             : $this->parseIdentifier($expr->var);
-        $direct = $cache !== null && $this->hasVar($value) && $this->getVarType($value) === Type::VAR
-            ? $this->resolveDirectMagicPropertyAccess($expr, $object, '__set')
+        if ($this->callbackPropertySignature($expr) !== null) {
+            $member = $this->propertyNameToStr($expr->name, literal: true);
+            return 'typephp_write_checked_callback(' . $object . ', ' . $member . ', ' . $value . ', '
+                . $this->getLexicalPropertyScope() . ')';
+        }
+        $direct = $cache !== null && ($integerWrite || ($this->hasVar($value) && $this->getVarType($value) === Type::VAR))
+            ? $this->resolveDirectMagicPropertyAccess($expr, $object, '__set', $integerWrite)
             : null;
         if ($direct !== null) {
             $property = $this->propertyNameToStr($expr->name, literal: true);
@@ -321,8 +461,7 @@ trait PropertyAccessTrait
                 : 'nullptr';
             return 'typephp_write_magic_property_direct('
                 . $object . ', ' . $property . ', ' . $value . ', ' . $scope . ', '
-                . $direct['classEntry'] . ', ' . $cache . ', [&]() {'
-                . $direct['function'] . '(' . $object . ', ' . $property . ', ' . $value . '); })';
+                . $direct['classEntry'] . ', ' . $cache . ', ' . $direct['function'] . ')';
         }
         if ($this->canEmitDynamicPropertyTarget($target)) {
             return $this->emitDynamicPropertyTargetWrite($target, $value, $cache);
@@ -690,7 +829,11 @@ trait PropertyAccessTrait
      * object. Materialising both operands preserves PHP's left-to-right
      * evaluation order and avoids ambiguous C++ overload resolution for Var.
      */
-    private function parseDynamicStaticPropertyFetch(Expr\StaticPropertyFetch $expr, bool $reference = false): string
+    private function parseDynamicStaticPropertyFetch(
+        Expr\StaticPropertyFetch $expr,
+        bool $reference = false,
+        ?Expr $write = null,
+    ): string
     {
         $classValue = $this->getDynamicStaticClassValue($expr->class);
         $propertyValue = $this->propertyNameToStr($expr->name, literal: true);
@@ -701,6 +844,10 @@ trait PropertyAccessTrait
         $this->addBeforeStmtLine($propertyVar . ' = ' . $propertyValue . ';');
 
         $className = '(' . $classVar . '.isObject() ? php::fn::get_class(' . $classVar . ') : php::toString(' . $classVar . '))';
+        if ($write !== null) {
+            return 'typephp_write_dynamic_static_property(' . $className . ', php::toString(' . $propertyVar
+                . '), php::copyValue(' . $this->parseExprAsValue($write) . '), ' . $this->getLexicalPropertyScope() . ')';
+        }
         $helper = $reference ? Symbol::getStaticPropertyRef() : Symbol::getStaticProperty();
         return $helper . '(' . $className . ', php::toString(' . $propertyVar . '))';
     }
@@ -793,6 +940,12 @@ trait PropertyAccessTrait
     protected function preparePropertyWriteTarget(NodeAbstract $left, bool $allowReadonlyAssignment = false): ?PropertyWriteTarget
     {
         if ($left instanceof Expr\PropertyFetch) {
+            if (!$left->name instanceof Node\Identifier && $this->isNativeObjectClass($this->detectClassOfExpr($left->var))) {
+                $this->fatalError($left, 'Dynamic native object property access is not supported');
+            }
+            if ($this->stdContainerOperand($left) !== null) {
+                $this->fatalError($left, 'Native instance containers cannot be replaced');
+            }
             $objectExpr = null;
             $propertyExpr = null;
             if (!$this->isNativePropertyAccess($left) && $this->isVarExpr($left->var)) {
@@ -895,6 +1048,11 @@ trait PropertyAccessTrait
 
     private function assertCanAssignObjectProperty(NodeAbstract $left, Expr $right, string $label): void
     {
+        $signature = $this->callbackPropertySignature($left);
+        if ($signature !== null) {
+            $this->checkCallbackPropertyAssignment($right, $signature);
+            return;
+        }
         $def = $this->getNativePropertyDef($left);
         if (!$def) {
             return;
@@ -966,6 +1124,14 @@ trait PropertyAccessTrait
 
     protected function wrapObjectPropertyAssignTypeCheck(NodeAbstract $left, Expr $right, string $rightExpr): string
     {
+        $signature = $this->callbackPropertySignature($left);
+        if ($signature !== null) {
+            if ($this->isNull($right)) {
+                return 'php::Object{}';
+            }
+            return $this->callbackValueSignature($right) === $signature
+                ? $rightExpr : $this->checkedCallbackProperty($signature, $rightExpr);
+        }
         $def = $this->getNativePropertyDef($left);
         if (!$def) {
             return $rightExpr;
@@ -1137,9 +1303,24 @@ trait PropertyAccessTrait
         $vars = $node->vars;
         $lines = [];
         foreach ($vars as $var) {
-            $this->assertImmutableMutationTarget($var);
+            if ($var instanceof Expr\Variable && is_string($var->name)
+                && isset($this->context->callbackSignatures[$this->parseVariable($var)])) {
+                $this->fatalError($var, 'Cannot unset a std::func variable');
+            }
+            if ($this->isFixedContainerBinding($var)) {
+                $this->fatalError($var, 'Std container bindings cannot be unset; use clear() instead');
+            }
+            $callback = $this->callbackPropertySignature($var);
+            $this->assertImmutableMutationTarget($var, $callback !== null);
             $this->assertNotNullsafeWriteContext($var);
             $this->assertNativePropertyHookDirectWriteTarget($var);
+            if ($callback !== null) {
+                // Reset through the ordinary assignment path. This preserves
+                // set visibility and never leaves an undefined Zend slot.
+                $this->preparePropertyWriteTarget($var);
+                $lines[] = $this->parseAssignFinally($var, new Expr\ConstFetch(new Node\Name('null')), false, true) . ';';
+                continue;
+            }
             if ($this->isArrayDimFetch($var)) {
                 if ($var->dim === null) {
                     $this->fatalError($var, 'Cannot use [] for array unset');
@@ -1159,7 +1340,13 @@ trait PropertyAccessTrait
                 } else {
                     $array = $this->parseIdentifier($var->var);
                     $dim = $this->parseIdentifier($var->dim);
-                    $lines[] = $array . '.offsetUnset(' . $dim . ');';
+                    if (!$this->isWasiTarget() && $this->getDirectArrayOperandType($var->var, $array) === Type::ARRAY
+                        && ($this->getDirectArrayOperandType($var->dim, $dim) === Type::INT
+                            || ($this->usesNativeScalarStorage(Type::INT) && $this->isPureNativeIntegerExpression($var->dim)))) {
+                        $lines[] = 'typephp_unset_index(' . $array . ', ' . $dim . ');';
+                    } else {
+                        $lines[] = $array . '.offsetUnset(' . $dim . ');';
+                    }
                 }
             } elseif ($this->isPropertyFetch($var)) {
                 if ($this->isVarExpr($var->var)) {
@@ -1212,9 +1399,6 @@ trait PropertyAccessTrait
                 $this->fatalError($var, 'Attempt to unset static property ' . $this->parseIdentifier($var->class) . '::$' . $this->parseIdentifier($var->name));
             } elseif ($this->isVarExpr($var)) {
                 $name = $this->parseIdentifier($var);
-                if ($this->isStdContainerParameter($name)) {
-                    $this->fatalError($var, 'Std container parameter bindings cannot be unset');
-                }
                 $this->assertStdContainerDoesNotEscapeNativeObjects($var, $name);
                 if (!$this->hasVar($name)) {
                     $this->errorUndefinedVariable($var);
@@ -1330,6 +1514,9 @@ trait PropertyAccessTrait
             if ($result !== null) {
                 return $this->applyNativePropertyAccessResult($expr, $result);
             }
+            if ($this->isNativeObjectClass($target->class)) {
+                $this->fatalError($expr, "Native class `{$target->class}` has no property `\${$target->property}`");
+            }
         }
 
         return $this->propertyNameToStr($property, literal: true);
@@ -1339,8 +1526,16 @@ trait PropertyAccessTrait
         NodeAbstract $object,
         NodeAbstract $property,
     ): ?InstancePropertyFetchTarget {
-        if (!$this->isVarExpr($object) or !$this->isIdExpr($property)) {
+        if (!$this->isIdExpr($property)) {
             return null;
+        }
+        if (!$this->isVarExpr($object)) {
+            // Resolve writes such as $items[$key]->value++ without evaluating
+            // the receiver. The writable fetch later evaluates it exactly once.
+            $class = $this->detectClassOfExpr($object);
+            return $this->isNativeObjectClass($class)
+                ? new InstancePropertyFetchTarget($this->parseIdentifier($property), $class)
+                : null;
         }
 
         $objectName = $this->parseIdentifier($object);
@@ -1356,6 +1551,32 @@ trait PropertyAccessTrait
         }
 
         return null;
+    }
+
+    /** Value reads are distinct from writable slots and isset/empty probes. */
+    protected function parsePropertyValue(Expr\PropertyFetch|Expr\StaticPropertyFetch $expr): string
+    {
+        $static = $expr instanceof Expr\StaticPropertyFetch;
+        $value = $static ? $this->parseStaticPropertyFetch($expr) : $this->parsePropertyFetch($expr);
+        $signature = $this->callbackPropertySignature($expr);
+        if ($signature === null) {
+            return $value;
+        }
+
+        $expr->setAttribute(self::ATTR_LOWERED_TYPE, Type::OBJECT);
+        if ($this->isNativeCallback($signature)) {
+            $this->fatalError($expr, 'Native callbacks cannot cross a Zend boundary');
+        }
+        // Native slots cannot be rebound by the VM. An empty Object is null.
+        if ($this->getNativePropertyClassDef($expr)?->nativeObject) {
+            return $value;
+        }
+        // Zend static properties have no write_property handler. Reflection
+        // and external PHP may have replaced a previously checked closure.
+        if ($static) {
+            return $this->checkedCallbackProperty($signature, $value);
+        }
+        return 'typephp_read_callback_property(' . $value . ', ' . $this->emitCallbackSignature($signature) . ')';
     }
 
     protected function parsePropertyFetchUpdate(Expr\PropertyFetch $expr): string
@@ -1378,13 +1599,19 @@ trait PropertyAccessTrait
         return $expr->getAttribute(self::ATTR_PROPERTY_FETCH_UPDATE, false) === true;
     }
 
-    protected function parsePropertyFetch(Expr\PropertyFetch $expr): string
+    protected function parsePropertyFetch(Expr\PropertyFetch $expr, ?string $targetStorage = null): string
     {
         $expr->setAttribute(self::ATTR_LOWERED_TYPE, null);
         if ($this->containsNullsafeChain($expr->var)) {
             return $this->parseNullsafeExpr($expr);
         }
 
+        if ($this->nativeEnumDeclarations && $this->isNativeEnum($enum = $this->detectClassOfExpr($expr->var))) {
+            return $this->parseNativeEnumProperty($expr, $enum);
+        }
+        if ($this->stdContainerOperand($expr) !== null) {
+            $this->fatalError($expr, 'Native instance containers cannot be used as PHP values');
+        }
         $pythonProperty = $this->parsePythonObjectPropertyFetch($expr);
         if ($pythonProperty !== null) {
             return $pythonProperty;
@@ -1419,7 +1646,7 @@ trait PropertyAccessTrait
             $this->setNativePropertyValueSource($expr, self::NATIVE_PROPERTY_VALUE_VAR);
             $field = $this->getNativeObjectMemberReceiver($objectName)
                 . $this->getNativeObjectPropertyCppName($resolution->propertyDef, $resolution->classDef);
-            return $this->isPropertyFetchUpdate($expr)
+            return $this->isPropertyFetchUpdate($expr) || $targetStorage === $resolution->propertyDef->nativeStorageType
                 ? $field
                 : $this->promoteNativeObjectPropertyValue($resolution->propertyDef, $field);
         }
@@ -1442,7 +1669,7 @@ trait PropertyAccessTrait
             $this->setNativePropertyValueSource($expr, self::NATIVE_PROPERTY_VALUE_VAR);
             $field = $this->getNativeObjectMemberReceiver($objectName)
                 . $this->getNativeObjectPropertyCppName($resolution->propertyDef, $resolution->classDef);
-            return $this->isPropertyFetchUpdate($expr)
+            return $this->isPropertyFetchUpdate($expr) || $targetStorage === $resolution->propertyDef->nativeStorageType
                 ? $field
                 : $this->promoteNativeObjectPropertyValue($resolution->propertyDef, $field);
         }
@@ -1472,7 +1699,7 @@ trait PropertyAccessTrait
         if ($directMagic !== null) {
             $getProperty = 'typephp_read_magic_property_direct('
                 . $objectVar . ', ' . $id . ', ' . $directMagic['classEntry'] . ', '
-                . $this->getPropertyAccessCache() . ', [&]() {'
+                . ($this->localLoopCallCache('php::PropertyCacheSlot') ?? $this->getPropertyAccessCache()) . ', [&]() {'
                 . ' return ' . $directMagic['function'] . '(' . $objectVar . ', ' . $id . '); })';
         } elseif ($this->isNativePropertyAccess($expr)) {
             $getProperty = $objectVar . '.attr(' . $id . ', ' . $this->escapeAttrMode($update) . ')';

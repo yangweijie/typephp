@@ -15,12 +15,11 @@ final class FinallyLoweringScope
 {
     /** @var list<Stmt> */
     public array $exits = [];
+    public ?string $cleanup = null;
 
     /** @param array<string, true> $labels */
     public function __construct(
-        public string $action,
-        public string $exception,
-        public string $cleanup,
+        public ?string $action,
         public int $depth,
         public array $labels,
     ) {

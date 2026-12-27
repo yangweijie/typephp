@@ -13,6 +13,7 @@ use PhpParser\Node;
 use PhpParser\Node\Expr;
 use PhpParser\NodeAbstract;
 use TypePhp\Entity\ClassDef;
+use TypePhp\Entity\EnumCaseRef;
 use TypePhp\Generator\Symbol;
 use TypePhp\Resolver\Reflection;
 
@@ -56,8 +57,8 @@ trait ClassConstantFetchTrait
         if (strcasecmp($const, 'class') === 0) {
             return true;
         }
-        if ($this->hasClass($class)) {
-            if ($this->getClass($class)->enum) {
+        if ($this->hasClass($class) || $this->hasInterface($class)) {
+            if ($this->hasClass($class) && $this->getClass($class)->enum) {
                 return false;
             }
             $nativeConst = $this->findNativeClassConst($expr, $class, $const);
@@ -102,6 +103,9 @@ trait ClassConstantFetchTrait
         $this->rejectPythonModuleClassConstantFetch($expr);
 
         if (!$this->isIdExpr($expr->name)) {
+            if ($this->nativeEnumTarget($expr->class) !== '') {
+                $this->fatalError($expr, 'Dynamic Native enum case names are not supported');
+            }
             return $this->parseDynamicClassConstNameFetch($expr);
         }
 
@@ -158,22 +162,54 @@ trait ClassConstantFetchTrait
                 return $this->getLiteralString($class);
             }
         }
+        // Global Type descriptors are consumed by the attribute readers.
+        // A project class with its own constants follows normal PHP lookup.
+        if (strcasecmp($class, 'Type') === 0 && !$this->hasClass($class)) {
+            $this->fatalError($expr, "Type::{$const} is only available in compile-time attributes");
+        }
         if (($self or $this->isNameExpr($expr->class)) and $this->isIdExpr($expr->name)) {
             if ($this->hasClass($class)) {
                 $classDef = $this->getClass($class);
+                if ($classDef->nativeEnum) {
+                    if (array_key_exists($const, $classDef->enumCases)) {
+                        $expr->setAttribute(self::ATTR_LOWERED_TYPE, Type::OBJECT);
+                        return $this->nativeEnumCase($class, $const);
+                    }
+                    if ($classDef->hasConstant($const)) {
+                        $constant = $classDef->getConstant($const);
+                        if (!$this->checkAccessible($classDef, $constant->flags)) {
+                            $this->fatalError($expr, "Inaccessible Native enum constant $class::$const");
+                        }
+                        $value = $this->evaluateCompileTimeClassConstant($expr, $classDef, $constant, $const, $classDef);
+                        if ($value instanceof EnumCaseRef && $value->enumClass === $classDef->getNamespacedName(false)) {
+                            return $this->nativeEnumCase($class, $value->caseName);
+                        }
+                        if (is_string($value) || is_int($value)) {
+                            return is_int($value) ? $this->genIntegerLiteral($value) : $this->getLiteralString($value);
+                        }
+                    }
+                    $this->fatalError($expr, "Unknown or unsupported Native enum constant $class::$const");
+                }
                 // zend_enum_get_case() assumes an existing case. Ordinary
                 // enum constants must use normal constant resolution instead.
                 // Unit enum cases have null values, so isset() is insufficient.
                 if ($classDef->enum && array_key_exists($const, $classDef->enumCases)) {
                     $expr->setAttribute(self::ATTR_LOWERED_TYPE, Type::OBJECT);
+                    if (!$this->isWasiTarget() && !$this->debug && !$this->noLiteralStrings
+                        && ($slot = $this->localLoopCallCache('TypePhpEnumCaseCache')) !== null) {
+                        return $slot . '.read(' . $this->getLocalClassEntryPtr($class) . ', '
+                            . '[]() -> const php::Str & { return ' . $this->getLiteralString($const) . '; })';
+                    }
                     $ce = $this->getClassEntryPtr($class);
                     return 'php::getEnumCase(' . $ce . ', ' . $this->getLiteralString($const) . ')';
                 }
                 if ($classDef->enum && !$this->hasDeclaredEnumConstant($classDef, $const)) {
                     $this->fatalError($expr, "Class constant `{$class}::{$const}` not found");
                 }
+            }
+            if ($this->hasClass($class) || $this->hasInterface($class)) {
                 $nativeConst = $this->findNativeClassConst($expr, $class, $const);
-                if ($nativeConst) {
+                if ($nativeConst !== false) {
                     $constant = $expr->getAttribute('nativeConst');
                     $expr->setAttribute(self::ATTR_LOWERED_TYPE, $constant?->loweredType);
                     return $nativeConst;
@@ -212,7 +248,7 @@ trait ClassConstantFetchTrait
             $class = '\\' . $this->classDef->extends;
         }
         $class = $this->getNamespacedClassName($class);
-        if (!$this->findNativeClassConst($expr, $class, $expr->name->toString())) {
+        if ($this->findNativeClassConst($expr, $class, $expr->name->toString()) === false) {
             return Type::VAR;
         }
         $constant = $expr->getAttribute('nativeConst');
@@ -262,15 +298,22 @@ trait ClassConstantFetchTrait
             }
         }
 
-        $target = $this->materializeDynamicClassConstTarget($expr->class);
-
         if ($const === 'class') {
-            return 'php::fn::get_class(' . $target . ')';
+            return 'php::fn::get_class(' . $this->materializeDynamicClassConstTarget($expr->class) . ')';
         }
 
         $scope = $this->methodDef && $this->classDef
             ? $this->getClassEntryPtr($this->getFullClassName())
             : 'nullptr';
+        if (!$this->isWasiTarget() && !$this->debug && strcasecmp($const, 'class') !== 0
+            && $expr->class instanceof Expr\Variable && is_string($expr->class->name)
+            && $this->getDirectArrayOperandType($expr->class, $this->parseVariable($expr->class)) === Type::STR
+            && $this->context->getMaterializedExpression($expr->class) === null
+            && ($slot = $this->localLoopCallCache('TypePhpConstantCache')) !== null) {
+            return $slot . '.read(' . $this->parseExprAsValue($expr->class) . ', '
+                . $this->getLiteralString($const) . ', ' . $scope . ')';
+        }
+        $target = $this->materializeDynamicClassConstTarget($expr->class);
         return 'php::classConstant('
             . $target . ', '
             . $this->getLiteralString($const) . ', '

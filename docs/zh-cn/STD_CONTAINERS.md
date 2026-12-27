@@ -3,7 +3,7 @@
 本文介绍四种 C++ 容器的[泛型声明](TYPE_ANNOTATIONS.md)和操作。保留 Zend Array 存储的 list 和 dict 见[强类型 PHP 数组](TYPED_ARRAYS.md)。
 
 > [术语表](GLOSSARY.md)中的 Native Container（原生容器）专指保存 [Native Object](NATIVE_CLASS_OBJECT.md) 的 Std 容器。
-> 它直接使用 C++ 存储，支持强类型引用参数和 Native Class 静态属性。普通 Std 容器局部变量通常使用 PHPX Box。
+> 它直接使用 C++ 存储，支持强类型引用参数和 Native Class 的实例、静态属性。普通 Std 容器局部变量通常使用 PHPX Box。
 > 详见[对象存储与传递模型](OBJECT_STORAGE_AND_PASSING_MODELS.md)。
 
 Swoole AOT 编译器为 PHP 提供了一组 `std` 强类型容器，用于在 AOT 编译场景下替代部分性能敏感路径中的 PHP Array。它们保留接近 PHP 的访问语法，同时让编译器获得明确的元素类型、键类型和容器结构，从而生成更直接、更低开销的 C++ 代码。
@@ -100,6 +100,459 @@ Swoole AOT 提供 `std` 容器，用来表达“这个容器的结构和元素�
 - `std::map`
 
 它们的目标不是完全替代 PHP Array，而是用于性能敏感、结构稳定、类型明确的代码路径。
+
+### 查询和复制容器
+
+Vector、Array、Map、OrderedMap、List 和 Dict 都支持以下方法。`K` 表示键类型，`T` 表示元素类型。Vector、Array 和 List 使用 `int` 下标。
+
+下表中的方法使用固定数量的位置参数，不能使用命名参数、参数展开、调用处的 `&` 或第一类 callable 语法（如 `$v->copy(...)`）。
+
+| 方法 | 行为 |
+| --- | --- |
+| `count(): int` | 返回当前元素数。多维 Array 返回第一维长度。 |
+| `isEmpty(): bool` | 等价于 `count() === 0`。定长 Array 调用 `clear()` 后仍保留所有位置。 |
+| `keyExists(K $key): bool` | 判断键或下标是否存在。即使值为 `null`，已存在的位置也返回 `true`。 |
+| `contains(T $value): bool` | 逐个严格比较元素值。Map 和 OrderedMap 查的是值，查键用 `keyExists()`。 |
+| `getOrDefault(K $key, T $default): T` | 仅在键不存在或下标越界时返回默认值，不插入元素。 |
+| `copy()` | 返回同类型的独立容器，保留键、元素类型和定长数组的形状。 |
+
+单参数 `contains($value)` 会检查元素类型并严格比较。List 和 Dict 还保留 PHP 数组的 `contains($value, $strict)`，对应 `in_array($value, $array, $strict)`。传 `false` 时使用宽松比较。C++ 容器只接受单参数形式。
+
+```php
+$scores = std::map<string, uint16>(['alice' => 90]);
+$backup = $scores->copy();
+$scores->clear();
+var_dump($scores->isEmpty(), $backup->count());       // true, 1
+var_dump($backup->keyExists('alice'));                 // true
+var_dump($backup->contains(90));                       // true
+echo $backup->getOrDefault('bob', 0);                  // 0
+```
+
+`getOrDefault()` 和普通方法一样，调用前会计算所有参数。即使键存在，默认值表达式也会执行。List 可以有不连续的下标，查找时以实际存在的键为准。多维 Array 的元素是一整行，传给 `contains()` 或作为默认值的行必须匹配元素类型和剩余维度。
+
+键和元素沿用写入时的类型检查与转换规则。已知类型不匹配会编译失败，动态值类型不匹配会抛出 `TypeError`。定宽整数和 `float32` 在转换时可能丢失精度、改变符号或溢出，请自行保证取值范围。读取结果按 PHP 的 `int` 或 `float` 使用。
+
+`copy()` 复制容器结构，List 和 Dict 使用 PHP 数组的写时复制。对象元素仍指向同一对象，`contains()` 也按对象身份判断。修改副本中的对象属性，原容器可见，删除副本中的元素则不影响原容器。包含原生对象的副本仍须使用匹配的强类型容器接收，不能转为 `any`。
+
+### 从 Vector 取出并删除元素
+
+```php
+$v = std::vector<int>([10, 20, 30]);
+echo $v->remove(1); // 20
+echo $v[1];         // 30
+echo $v->pop();     // 30
+echo $v->count();   // 1
+```
+
+- `pop(): T` 取出末尾元素，时间复杂度为 O(1)。空 Vector 抛出 `UnderflowException`。
+- `remove(int $index): T` 取出指定位置的元素，把后续元素向前移动一位，最坏时间复杂度为 O(n)。下标为负数或超出范围时抛出 `OutOfBoundsException`。
+- 两个方法都会缩短 Vector。`unset($v[$index])` 只重置该位置，长度不变。遍历期间在同一个 Vector 上调用 `pop()` 或 `remove()` 会抛出 `Error`，通过别名调用也一样。
+
+### 写入 Vector 和填充数组
+
+```php
+$v = std::vector<uint16>();
+$v->reserve(8);
+$v->push(10);
+$v->push(30);
+$v->insert(1, 20);    // [10, 20, 30]
+echo $v->first();     // 10
+echo $v->last();      // 30
+$v->resize(5);        // [10, 20, 30, 0, 0]
+$v->fill(7);          // [7, 7, 7, 7, 7]
+echo $v->count();     // 5
+var_dump($v->capacity() >= 8); // true
+```
+
+- `push(T $value): void` 等价于 `$v[] = $value`。`insert(int $index, T $value): void` 在指定位置插入，后续元素向后移动。允许在 `count()` 处追加。下标为负数或大于 `count()` 时抛出 `OutOfBoundsException`。
+- `resize(int $size): void` 改变长度。缩短时移除尾部元素，增长时用元素类型的默认值补齐，例如整数为 `0`，原生对象槽为 `null`。负长度抛出 `ValueError`。
+- `capacity(): int` 返回已分配空间能容纳的元素数。`reserve()` 预留空间，保留原长度。实际容量可能大于申请值。
+- 遍历期间不能对同一个 Vector 调用 `push()`、`insert()` 或 `resize()`。
+
+Vector 和定长 Array 都支持 `first()`、`last()` 和 `fill()`。前两个方法读取首尾元素，保留原长度，容器为空时抛出 `UnderflowException`。`fill(T $value): void` 覆盖所有已有元素，参数只计算一次。传入对象时，所有位置指向同一个对象。
+
+多维 Array 的 `first()` 和 `last()` 返回独立的行副本，`fill()` 填充所有维度。也可以只填充指定的一行。
+
+```php
+$grid = std::array<int16, [2, 3]>();
+$grid->fill(-1);
+$grid[1]->fill(9);
+echo $grid->first()->last(); // -1
+echo $grid[1][2];            // 9
+```
+
+### 插入、删除和提取 Map 数据
+
+```php
+$scores = std::orderedMap<string, float32>();
+var_dump($scores->insert('bob', 90.5)); // true
+var_dump($scores->insert('bob', 80.0)); // false
+$scores->insert('alice', 95.0);
+$names = $scores->keys();     // std::vector<string>
+$points = $scores->values();  // std::vector<float32>
+echo $names->first();         // alice
+echo $points->last();         // 90.5
+var_dump($scores->remove('bob')); // true
+var_dump($scores->remove('bob')); // false
+```
+
+Map 和 OrderedMap 的 `insert(K $key, T $value): bool` 只在键不存在时插入。键已存在时返回 `false` 并保留原值。需要覆盖时使用 `$scores[$key] = $value`。`remove(K $key): bool` 返回是否删除了该键。遍历期间不能调用这两个方法。
+
+`keys()` 和 `values()` 分别按遍历顺序生成独立的 `std::vector<K>` 和 `std::vector<T>`。OrderedMap 按键排序，Map 不保证顺序。两次提取之间请保持容器不变，以便按下标对应键和值。两种操作都需要 O(n) 时间和额外空间，逐项处理时可直接使用 `foreach`。
+
+结果保留定宽存储类型。插入前请检查取值范围，转换后的键可能与已有键相同。原生对象的 `values()` 仅复制对象引用，保持对象身份，仍需使用匹配的强类型 Vector 接收或传递。
+
+### 查找、切片和排序
+
+```php
+$v = std::vector<int>([10, 20, 30, 40, 50]);
+echo $v->indexOf(20);     // 1
+echo $v->swapRemove(1);   // 20
+// [10, 50, 30, 40]
+$v->sort();               // [10, 30, 40, 50]
+$tail = $v->slice(-2);    // [40, 50]
+$v->reverse();            // [50, 40, 30, 10]
+echo $tail->first();      // 40
+```
+
+- Vector 的 `swapRemove(int $index): T` 用末尾元素补位，返回被删除的元素。耗时 O(1)，可能改变顺序。下标越界时抛出 `OutOfBoundsException`。需要保序时使用 `remove()`。
+- Vector 和 Array 的 `indexOf(T $value): int` 按 `contains()` 的规则查找，返回第一个匹配位置，未找到返回 `-1`。`reverse(): void` 原地反转。多维 Array 按第一维查找和反转整行。
+- Vector 和一维 Array 的 `slice(int $offset, int $length): std::vector<T>` 返回独立的强类型 Vector。省略长度时取到末尾。负偏移从末尾起算，负长度表示排除末尾的相应数量，超出范围返回空 Vector 或截取有效部分。
+- Vector 和一维 Array 的 `sort(): void` 原地稳定升序排序，支持数字、布尔值和字符串。字符串按字节比较。对象需要传入比较函数。比较函数接收两个元素，返回负整数、零、正整数分别表示前者在前、顺序不变、后者在前。
+
+```php
+$v = std::vector<int>([1, 3, 2]);
+$v->sort(fn(int $a, int $b): int => $b <=> $a);
+echo $v->first(); // 3
+```
+
+### 用强类型回调筛选、映射和累加
+
+```php
+$numbers = std::vector<uint8>([1, 2, 3, 4]);
+$scores = $numbers
+    ->filter(fn(int $n): bool => $n > 2)
+    ->map(fn(int $n): int => $n * 100);
+$total = $scores->reduce(fn(int $sum, int $n): int => $sum + $n, 0);
+echo $total; // 700
+```
+
+| 方法 | 回调签名 | 结果 |
+| --- | --- | --- |
+| `filter($predicate)` | `std::func<(T): bool>` | 保留返回 `true` 的元素及原存储类型。 |
+| `map($transform)` | `std::func<(T): U>` | 用每次调用的返回值构建元素类型为 `U` 的新容器。 |
+| `reduce($combine, $initial)` | `std::func<(A, T): A>` | 从初始值开始，依次传入累计值和当前元素，返回最终累计值。空容器直接返回初始值。 |
+
+Vector 和一维 Array 的 `filter()`、`map()` 返回新的 Vector。Map 和 OrderedMap 返回同种映射容器，保留键及其存储类型，回调只接收值。`reduce()` 按遍历顺序处理，结果依赖顺序时请使用有序容器。List 和 Dict 沿用 PHP 数组方法。
+
+可传入闭包或签名已知的 `std::func`。编译器检查参数个数、参数类型和返回类型，不接受引用参数。`reduce()` 的初始值、累计参数和返回值的 PHP 类型必须一致。`std::func` 签名中定宽整数使用 `int`，`float32` 使用 `float`。示例中的筛选结果保留 `uint8`，映射结果为 `std::vector<int>`，可以保存 `300` 和 `400`。
+
+原生对象按身份查找，切片和筛选保留原对象引用。回调签名中出现原生类时，编译器直接传递原生对象。含原生对象的结果仍需匹配的强类型容器。非空原生对象参数遇到 `null` 槽位会抛出 `Error`。
+
+避免在回调中修改源容器。遍历或执行回调期间不能通过别名改变源 Vector 或映射容器的结构。比较函数抛出异常时，排序不会提交新的顺序，回调自身的副作用仍然保留。
+
+### 编译期内联闭包
+
+直接传给 `filter()`、`map()`、`reduce()` 和 `sort()` 的 `fn` 或匿名函数，如果签名已知、不会逃逸且捕获方式受支持，编译器会生成局部 C++ lambda。无需额外注解。算法直接调用它，无需为每个元素经过 ZendVM 分派。C++ 编译器决定是否把函数体展开到调用位置。
+
+```php
+$v = std::vector<uint8>([1, 2, 3, 255]);
+$result = $v->filter(fn(int $n): bool => $n > 2)
+            ->map(fn(int $n): int => $n * 10);
+echo $result->last(); // 2550
+```
+
+闭包按容器的实际存储类型接收元素，函数体仍遵循 TypePHP 的运算规则。
+
+| 容器元素 | PHP 形参 | C++ 入参 | 函数体内的行为 |
+| --- | --- | --- | --- |
+| 定宽整数 | `int` 或对应定宽整数 | 对应的定宽整数，如 `uint8_t` | 按 PHP `int` 运算，`uint64` 高位值沿用现有有符号转换规则。 |
+| `float32` | `float` 或 `float32` | `float` | 转为 PHP `float` 精度运算，写入容器时已经丢失的精度无法恢复。 |
+| 原生类 `Item` | `Item` | 原生对象指针 | 保留对象身份和非空检查，修改属性会影响原对象。 |
+
+上例中 `filter()` 保留 `uint8`，`map()` 按声明返回 `std::vector<int>`。可确定的标量和原生对象直接返回，动态表达式仍会检查返回类型。
+
+#### 显式指定位宽
+
+```php
+$v = std::vector<uint8>([100, 200]);
+$wide = $v->map(fn(uint8 $n): int => $n * 10);    // [1000, 2000]
+$bytes = $v->map(fn(uint8 $n): uint8 => $n * 10); // [232, 208]
+$sum = $v->reduce(fn(uint16 $a, uint8 $n): uint16 => $a + $n, 0); // 300
+```
+
+- 定宽类型只允许用于原生类属性、C++ Std 容器及其算法的直接内联闭包。元素形参可以写 `int` 或 `float`，显式写定宽类型时必须与容器值的存储类型完全一致，包括符号。映射容器只传值。
+- 位宽约束传入和返回时的存储。函数体内的运算和局部赋值仍用 `int` 或 `float`。`map()` 按声明或推导的返回类型创建结果容器。上例第二次映射在返回时转为 `uint8`。开发者须自行防止截断、溢出、符号变化及 `float32` 精度丢失。
+- `reduce()` 默认按初始值的类型累计。显式指定累计位宽时，首个形参与返回值必须声明相同的定宽类型。初始值和每轮结果都转换到该类型，空容器也会转换初始值。最终结果在 PHP 中为 `int` 或 `float`。
+- `filter()` 的判定函数仍返回 `bool`，`sort()` 的比较函数仍返回 `int`。有定宽声明的闭包必须直接写在算法调用处并能内联。引用捕获、绑定 `$this`、保存后再传入、`std::func` 和 `std::thread()` 入口均不允许使用定宽签名。无法内联时编译报错。
+- 显式定宽签名要求对应的 PHP 标量使用原生运算模式。启用 `varint_types` 或 `bigint_types` 时不能声明定宽整数形参或返回值，启用 `decimal_types` 时不能声明 `float32` 形参或返回值。
+- 不指定宽度时，可复用签名匹配的 `std::func`。编译器拒绝签名未知的 PHP `callable`、函数名字符串及普通可调用对象。
+
+按值捕获在创建闭包时取快照。内联闭包可以捕获原生对象，快照保留同一对象的引用。引用捕获、绑定 `$this` 或经变量转发的回调沿用原有闭包和 `std::func` 的规则及限制。闭包内部的函数调用遵循各自的调用规则。
+
+### 算法融合
+
+对 Vector 和一维 Array 连续调用两次或更多次 `filter()`、`map()` 时，TPC 会尝试将它们合并为一次遍历。可以按任意顺序组合和重复，无需额外注解。如果能提前确定切片范围，或在遍历时按匹配数量取值，`slice()` 也能参与融合。
+
+```php
+$v = std::vector<uint8>([100, 200]);
+$result = $v->map(fn(uint8 $n): uint8 => $n * 10)
+            ->filter(fn(uint8 $n): bool => $n > 220)
+            ->map(fn(uint8 $n): uint16 => $n * 2);
+echo $result->first(); // 464
+```
+
+融合后，每个元素依次经过各个阶段。筛选失败就跳过当前元素，只有最终结果写入新 Vector。编译器省去中间容器，但保留每个 `map()` 的类型转换。上例先把 `1000` 和 `2000` 分别转成 `uint8` 的 `232` 和 `208`，只有 `232` 通过筛选。类似地，返回 `float32` 时先舍入到单精度，再交给下一步按 PHP `float` 运算。
+
+- 仅对签名已知的内联闭包尝试融合。支持直接写出的箭头函数和只含一条 `return` 的匿名函数，可以按值捕获类型已知的局部标量。常见可融合表达式包括数值加减乘除、整数取模、比较和布尔运算。原生整数的 `/` 和 `%` 允许使用变量作为除数。融合不会增加运行时零检查，请确保除数非零，否则程序可能异常终止。
+- 函数调用、写对象属性、引用捕获、动态类型、可能抛出异常的操作和转发的 `std::func` 都会阻止跨该步骤融合。原生对象属性的读取规则见下文。原有的签名检查仍然有效。
+- 只有编译器能确认重排安全时才融合。否则仍先执行完前一个阶段，再执行下一个阶段，保留副作用、捕获和异常的先后顺序。需要保留中间结果时，把它赋给局部变量即可。
+- 输出 Vector 通常按输入长度预留空间。如果筛选后还有其他阶段，且最终元素比输入元素更宽，则按需扩容。`capacity()` 可能与分阶段执行不同，请用 `count()` 获取实际元素数。
+
+在 1,048,576 个 `uint16` 元素的本地测试中，`filter → map` 从 4.114 ms 降到 2.533 ms（约 1.62 倍），`map → filter → map → filter → map` 从 9.529 ms 降到 2.187 ms（约 4.36 倍）。这是 Windows x64 上 MSVC `/O2` 的实测示例，实际收益取决于平台、筛选比例和回调开销。参见[测试方法与复现步骤](../../benchmark/container-fusion/README.md)。
+
+#### 直接累加或计数
+
+如果只需要一个数值，可以在一次或多次 `filter()`、`map()` 后直接调用 `reduce()` 或 `count()`。满足上面的融合条件时，TPC 最多遍历一次源容器，无需创建结果 Vector。
+
+```php
+$bytes = std::vector<uint8>([100, 200, 1]);
+$sum = $bytes->map(fn(uint8 $n): uint8 => $n * 10)
+             ->filter(fn(uint8 $n): bool => $n > 200)
+             ->reduce(fn(uint16 $s, uint8 $n): uint16 => $s + $n, 0);
+$count = $bytes->filter(fn(uint8 $n): bool => $n >= 100)->count();
+echo $sum, ' ', $count; // 440 2
+```
+
+映射后的三个值是 `232`、`208`、`10`。前两个通过筛选，按输入顺序累加。初始值和每次累加的结果都会转换为累加器的存储类型，包括定宽整数截断和 `float32` 舍入。输入为空或全部被过滤时，`reduce()` 返回转换后的初始值，`count()` 返回 `0`。
+
+累加回调也要满足内联和无副作用的条件。初始值可用字面量或类型已知的局部标量。若初始值来自函数调用，TPC 会先完成前面的转换，再计算初始值，以免改变执行顺序。
+
+同一组测试中，对照组已融合 `filter → map`，并把结果保存到局部变量。直接串联 `reduce()` 后耗时从 2.821 ms 降到 0.860 ms（约 3.28 倍），串联 `count()` 后从 2.325 ms 降到 0.533 ms（约 4.36 倍）。
+
+#### 什么时候可以省去 map()
+
+纯 `map()` 只改变元素的值，保留元素数量和键。TPC 先检查回调签名和定宽类型，再判断后面的步骤是否需要映射结果。
+
+```php
+$v = std::vector<uint8>([100, 200, 1]);
+$total = $v->map(fn(uint8 $n): uint8 => $n * 10)->count();
+$kept = $v->filter(fn(uint8 $n): bool => $n >= 100)
+          ->map(fn(uint8 $n): uint8 => $n * 10)->count();
+$large = $v->map(fn(uint8 $n): uint8 => $n * 10)
+           ->filter(fn(uint8 $n): bool => $n > 220)->count();
+echo $total, ' ', $kept, ' ', $large; // 3 2 1
+```
+
+- `$total` 直接读取源容器大小，时间复杂度为 O(1)，无需生成循环或映射闭包。`map(...)->isEmpty()` 同理。对于 `map(...)->slice(1, 2)->count()`，TPC 只计算切片边界，无需读取元素。
+- `$kept` 只执行筛选并统计匹配数量，后面的乘法不影响计数。
+- `$large` 的筛选条件依赖映射结果，因此保留乘法。转换为 `uint8` 后的值依次为 `232`、`208` 和 `10`，只有 `232` 通过筛选。后续条件使用 `float32` 结果时，同样会先舍入到单精度。
+
+如果映射不影响要查询的键或下标，`keyExists()` 也可以省去映射。例如，`$prices->map(...)->keyExists('tea')` 可以直接查询原键。OrderedMap 后续只取 `keys()` 时，也能省去只改变值的映射。如果哈希表重建会影响可观察的遍历顺序，TPC 会保留重建步骤。
+
+这项优化仅适用于符合条件的内联回调。带副作用的调用、通过 `std::func` 传入的回调和原生对象参数的非空检查都会保留。对含除法或取模的映射，TPC 保守地保留运算，不增加除零检查。把中间 Vector 保存到变量后，仍能读到映射后的值。可用 `benchmark/container-fusion/map-elision-workload.php` 与上一版已融合的实现对比。
+
+#### 在筛选前后使用切片
+
+Vector 和一维 Array 的 `slice()` 可以与其他操作融合。切片放在 `filter()` 前后，偏移量的计数方式不同。
+
+```php
+$v = std::vector<int>([1, 2, 3, 4, 5, 6, 7, 8]);
+$sum = $v->slice(-4, -1)->reduce(fn(int $s, int $n): int => $s + $n, 0);
+echo $sum; // 18
+
+$page = $v->filter(fn(int $n): bool => $n % 2 === 0)
+          ->slice(1, 2)
+          ->map(fn(int $n): int => $n * 10);
+// [40, 60]
+```
+
+- **先切片再筛选**时，输入长度已知，偏移量和长度可以是整型局部变量，也可以是负数。上例求和只读取 `5`、`6`、`7`。连续切片会逐步缩小同一段范围。直接调用 `slice($offset, $length)->count()` 或 `slice($offset, $length)->isEmpty()` 时，只需计算边界。
+- **先筛选再切片**时，偏移量按通过筛选的元素计数。偏移量和长度均非负时，可以边筛选边取值。第二个例子跳过 `2`，处理 `4` 和 `6`，取满后就停止，连 `7` 都不需要读取。每次切片只统计到达该步骤的元素。省略长度时取到末尾。
+
+切片后可以继续变换、累加或查询。每次 `map()` 仍在原来的位置转换定宽整数或将 `float32` 舍入到单精度。把切片保存到变量会得到独立的 Vector，其中的原生对象仍指向同一实例。原生对象容器可以先切片再做只读变换。切片前已有的原生对象回调、带副作用的参数仍按原顺序执行，以保留必要的空值检查和副作用。
+
+在 `slice-workload.php` 基准中，对中间一半元素求和加速了 2.36 倍。筛选偶数后取同样大小的分页求和，靠前的一页加速了 35.39 倍，最后一页加速了 1.11 倍。两页各有 8,192 个元素，只有前者可以跳过大部分遍历。
+
+#### 使用动态分页参数
+
+筛选后调用 `slice()` 时，可以直接传入 `int` 类型的函数参数或局部变量。在原生整数模式下，还支持简单的加、减、乘运算。下面的例子从第 1 页开始计数。
+
+```php
+function evenPage(std::vector<int> $v, int $page, int $size): std::vector<int> {
+    return $v->filter(fn(int $n): bool => $n % 2 === 0)
+             ->slice(($page - 1) * $size, $size)
+             ->map(fn(int $n): int => $n * 10);
+}
+
+function main(): void {
+    $v = std::vector<int>([1, 2, 3, 4, 5, 6, 7, 8]);
+    $result = evenPage($v, 2, 2);
+    echo $result->first(), ' ', $result->last(); // 60 80
+}
+```
+
+TPC 在遍历前对每个边界参数求值一次。取第 2 页时偏移量为 2，先跳过符合条件的 `2` 和 `4`，再对 `6` 和 `8` 执行 `map()`。偏移量和长度均非负时，无需创建中间 Vector。长度为 0 时返回空页，省略长度时保留剩余所有匹配项。
+
+如果筛选后的任一切片使用了负偏移或负长度，TPC 会分阶段执行，按该步的实际匹配总数计算边界。例如，`$offset = -2`、`$size = 2` 时，`slice($offset, $size)` 取最后两个匹配项。`slice($i++, $size)` 等参数有副作用的调用仍按原顺序求值，编译器不会跨过这一步融合。
+
+同一基准中，使用动态参数取靠前的一页时，耗时从显式保存中间 Vector 的 2.5947 ms 降到 0.0827 ms（约 31.37 倍）。取最后一页或使用负偏移回退时，耗时都和分阶段执行基本相同。
+
+#### 找到结果就停止遍历
+
+在一次或多次 `filter()`、`map()` 后直接调用下列查询方法时，满足融合条件的链可以跳过剩余元素，无需创建结果 Vector。
+
+| 查询 | 何时停止 | 没有匹配项 |
+| --- | --- | --- |
+| `first()` | 从头找到第一个通过筛选的元素 | 抛出 `UnderflowException` |
+| `last()` | 从尾部找到第一个通过筛选的元素 | 抛出 `UnderflowException` |
+| `isEmpty()` | 有一个元素通过筛选就返回 `false` | 返回 `true` |
+| `contains($value)` | 找到相等的结果就返回 `true` | 返回 `false` |
+| `indexOf($value)` | 找到相等的结果就返回它在结果序列中的下标 | 返回 `-1` |
+| `keyExists($key)` | 确认结果中存在该下标或键就返回 `true` | 返回 `false` |
+| `getOrDefault($key, $default)` | 找到该下标或键就返回对应的值 | 返回类型转换后的默认值 |
+
+```php
+$values = std::vector<uint8>([1, 100, 2, 200]);
+$index = $values->filter(fn(uint8 $n): bool => $n >= 100)
+                ->map(fn(uint8 $n): uint8 => $n * 10)
+                ->indexOf(208);
+echo $index; // 1
+```
+
+筛选后只剩 `100` 和 `200`，乘以 10 再转为 `uint8` 得到 `232` 和 `208`。`indexOf()` 从 0 开始计数，所以返回 `1`。`contains()` 和 `indexOf()` 按最终元素的存储类型转换查找值，沿用普通容器的比较规则。
+
+如果查找值来自函数调用，TPC 会先完成前面的转换，再调用函数取得查找值。带副作用的回调仍会按原顺序执行，不会因提前命中而少调用。
+
+#### 按下标或键查询
+
+```php
+$v = std::vector<int>([1, 2, 3, 4, 5, 6]);
+$value = $v->filter(fn(int $n): bool => $n % 2 === 0)
+           ->map(fn(int $n): int => $n * 10)
+           ->getOrDefault(1, -1);
+$found = $v->filter(fn(int $n): bool => $n % 2 === 0)->keyExists(3);
+var_dump($value, $found); // int(40), bool(false)
+
+$prices = std::map<string, int>();
+$prices['tea'] = 12;
+$price = $prices->filter(fn(int $n): bool => $n >= 10)
+                ->getOrDefault('tea', 0);
+echo $price; // 12
+```
+
+对 Vector 和一维 Array，查询使用**结果序列的下标**，从 0 开始计数。第一次查询跳过偶数 `2`，把 `4` 映射为 `40` 后就能停止。第二次查询要找第 4 个偶数，实际只有 3 个，因此返回 `false`。负下标按越界处理。
+
+- 只有 `map()` 和 `slice()` 时，TPC 可以直接定位元素，`keyExists()` 只需检查边界。筛选后，只有到达查询步骤的元素才参与下标计数。筛选后的切片使用负偏移或负长度时，仍按分阶段方式执行。
+- Map 和 OrderedMap 的 `filter()`、`map()` 保留原键。上例可以先查找 `'tea'`，只对该键对应的值做判断。调用 `keys()` 或 `values()` 后，查询参数改为遍历顺序中的下标。TPC 会保留维持该顺序所需的哈希表重建步骤。
+- `getOrDefault()` 先求出键，再对默认值求值一次，即使命中也会计算默认值。默认值会转换成最终的存储类型，包括定宽整数和 `float32`。键或默认值中有函数调用、变量修改时，查询仍分阶段执行。原生对象源容器也会保留分阶段查询，以免跳过后续元素的空值检查。
+
+在 `benchmark/container-fusion/lookup-workload.php` 中，靠前命中时只需检查 1,048,576 个输入中的前 16,385 个，`getOrDefault()` 和 `keyExists()` 分别加速约 197.96 倍和 149.01 倍。需要遍历全部输入才能确认未命中时，分别加速约 2.85 倍和 2.39 倍。实际收益取决于多早能找到目标位置。
+
+#### 直接处理 Map 和 OrderedMap 的键或值
+
+如果只需要消费键或值，可以直接在 `keys()` 或 `values()` 后串联算法。对于标量容器，TPC 可以逐项读取键或值，省掉中间 Vector。单独保存 `keys()` 或 `values()` 的结果仍会得到独立的 Vector。
+
+```php
+$prices = std::orderedMap<string, uint16>();
+$prices['pear'] = 8;
+$prices['apple'] = 12;
+$prices['lime'] = 3;
+
+$names = $prices->filter(fn(uint16 $p): bool => $p >= 8)->keys();
+echo $names->first(); // apple
+
+$total = $prices->values()
+                ->map(fn(uint16 $p): uint16 => $p * 2)
+                ->reduce(fn(int $sum, uint16 $p): int => $sum + $p, 0);
+echo $total; // 46
+```
+
+第一条链按键顺序筛选价格，把符合条件的键直接写入结果 Vector。第二条链依次读取价格、翻倍并累加，不创建临时容器。内联闭包的定宽参数要与当前元素的存储类型一致。`keys()` 后使用键类型，`values()` 后使用值类型。
+
+| 写法 | 融合规则 |
+| --- | --- |
+| Map 或 OrderedMap 先调用 `keys()`、`values()` | 后续可融合 `slice()`、`filter()`、`map()`、累加、计数和查询。`keys()->count()` 和 `values()->isEmpty()` 等直接读取源容器大小。 |
+| OrderedMap 直接调用 `filter()`、`map()` | 按键顺序处理值，保留原键及其存储类型。可以继续累加、查询或提取键和值。 |
+| Map 直接调用 `filter()`、`map()` | 以 `count()`、`isEmpty()`、`contains()`、`keyExists()`、`getOrDefault()` 结束时可以省去中间 Map。其他情况会保留可能改变遍历顺序的重建步骤，之后仍可融合提取键或值的操作。 |
+
+普通 Map 没有固定的遍历顺序。`$map->values()->last()` 返回当前遍历顺序中的最后一个值，需要正向扫描整张表。若业务依赖键顺序，请使用 OrderedMap。动态值和带副作用的回调仍走原有分阶段路径。
+
+#### 对提取的键或值切片
+
+在 `keys()` 或 `values()` 后直接调用 `slice()` 取一页数据，可以省去复制全部键或值的开销。即使 Map 使用字符串键，偏移量也表示从 0 开始的整数位置，长度表示要取的元素个数。
+
+```php
+$prices = std::orderedMap<string, uint16>();
+$prices['tea'] = 12;
+$prices['apple'] = 8;
+$prices['milk'] = 10;
+$prices['pear'] = 9;
+
+$page = $prices->keys()->slice(1, 2);
+echo $page->first(), ' ', $page->last(), "\n"; // milk pear
+
+$total = $prices->values()->slice(-2)
+                ->reduce(fn(int $sum, uint16 $n): int => $sum + $n, 0);
+echo $total; // 21
+```
+
+OrderedMap 按键顺序依次访问 `apple`、`milk`、`pear`、`tea`。第一个示例得到独立的 Vector，包含 `milk` 和 `pear`。求和示例直接累加最后两个价格（`9 + 12`），无需创建完整的值列表或切片 Vector。
+
+- **Map** 按哈希表当前的遍历顺序从头跳过指定数量的元素，取满即可停止。取最后一页仍可能需要扫描整张表。如果前面的操作会重建哈希表，TPC 会先保留该重建步骤，再按新表的顺序选取元素。
+- **OrderedMap** 在边界已知时可以从较近的一端定位，输出顺序保持不变。两种容器直接调用 `keys()->slice(1, 2)->count()` 时，都只需根据容器大小计算切片长度。
+- 筛选前的负偏移和负长度按投影总长度计算。筛选后按匹配项计数，遵循相同的[动态分页规则](#使用动态分页参数)。筛选后使用负数边界需要先确定匹配总数。带副作用的参数仍按原顺序求值。
+- 对原生对象的值列表切片时，结果元素仍指向原来的对象。切片前需要检查原生对象参数的回调也会保留。
+
+在 `benchmark/container-fusion/projection-slice-workload.php` 的 65,536 个元素中，每页取 1,024 个元素求和。Map 靠前的一页加速约 41.13 倍，最后一页约 1.23 倍。OrderedMap 对应的结果为 72.61 倍和 60.14 倍。实际耗时受哈希表布局和分页位置影响。
+
+#### 读取原生对象的属性
+
+Vector、一维 Array、Map 和 OrderedMap 可以在同一次遍历中筛选原生对象、读取标量属性并累加。Map 仍遵守上面的遍历顺序限制。
+
+```php
+#[Native]
+class Sample {
+    public uint8 $id;
+    public function __construct(int $id) {
+        $this->id = $id;
+    }
+}
+
+function main(): void {
+    $rows = std::vector<Sample>();
+    $rows->push(new Sample(100));
+    $rows->push(new Sample(200));
+    $sum = $rows->filter(fn(Sample $r): bool => $r->id >= 100)
+                ->map(fn(Sample $r): uint8 => $r->id * 10)
+                ->reduce(fn(int $s, uint8 $n): int => $s + $n, 0);
+    echo $sum; // 440
+}
+```
+
+两个对象都通过筛选。`map()` 将 `1000` 和 `2000` 分别转换成 `uint8` 的 `232` 和 `208`，再用 `int` 累加得到 `440`。整个过程无需创建筛选后的对象容器或保存映射结果的 Vector。
+
+- 可以直接读取闭包参数的公开、非空、无读取钩子的标量实例属性，包括定宽整数和 `float32`。可以按值捕获原生对象，用 `===` 或 `!==` 比较对象身份。
+- `filter()` 和原样返回参数的 `map(fn(Sample $r): Sample => $r)` 保留同一个对象。结果容器独立，修改其中对象的属性会影响持有同一对象的其他变量。编译器保留非空检查和 GC 根保护。
+- `count()` 和使用标量累加器的 `reduce()` 可以与前面的步骤融合。对原生对象来源，`first()`、`last()`、`isEmpty()`、`contains()`、`indexOf()`、`keyExists()` 和 `getOrDefault()` 仍在前面的转换完成后执行，避免跳过后续空槽的检查。
+- 写属性、调用方法、创建或克隆对象、读取嵌套对象属性以及使用对象累加器时，保留相应的分阶段执行。
+
+### 如何清空容器
+
+```php
+$scores = std::vector<int>([80, 95]);
+$scores->clear();
+$scores[] = 100;
+echo $scores[0];  // 100
+```
+
+Vector、Map 和 OrderedMap 清空后长度为 0。共享容器的其他变量也会看到这个变化。定长 Array 保留各维长度，元素重置为初始值。遍历可变长容器时不能清空它。
+
+编译器禁止 `unset($scores)` 和用动态值覆盖容器变量。在 Vector 或 Array 中，`unset($scores[0])` 只重置该元素，长度不变。
+
+### 可以直接读取函数返回的容器吗？
+
+如果 `items()` 返回 `std::vector<int>`，可以直接写 `items()[0]`、`count(items())` 或 `foreach (items() as $item)`。每处调用只执行一次。需要多次读写同一份数据时，先写 `$items = items();`。
 
 ## std::array
 
@@ -304,6 +757,49 @@ $map = std::orderedMap<string, User>();
 
 类类型容器会在写入时检查对象类型，避免错误对象混入。
 
+## 定宽整数和 float32
+
+如果传感器编号在 0 到 65535 之间，可以用 `uint16` 存储编号。如果温度只需单精度，可以用 `float32` 存储读数。
+
+```php
+#[Native]
+class Reading
+{
+    public uint16 $sensor;
+    public float32 $temperature;
+}
+
+function main(): void
+{
+    $r = new Reading();
+    $r->sensor = 7;
+    $r->temperature = 23.5;
+
+    $latest = std::map<uint16, float32>();
+    $latest[$r->sensor] = $r->temperature;
+    $latest[8] = 21;
+    var_dump($latest[7], $latest[8]);
+}
+```
+
+输出为 `float(23.5)` 和 `float(21)`。第一条写入直接使用原生对象的同类型字段。第二条写入把整数键 `8` 转为 `uint16`，把整数值 `21` 转为 `float32`。
+
+| 类型 | Map 和 OrderedMap 的键 | Array、Vector、Map 和 OrderedMap 的值 | 读入 PHP 表达式 |
+| --- | --- | --- | --- |
+| `int8`、`int16`、`int32` | 支持 | 支持 | `int` |
+| `uint8`、`uint16`、`uint32`、`uint64` | 支持 | 支持 | `int` |
+| `float32` | 不支持 | 支持 | `float` |
+
+这些类型只用于上述 C++ 容器、[容器算法的直接内联闭包](#显式指定位宽)和[原生类属性](NATIVE_CLASS_OBJECT.md)，包括构造器提升属性。`std::list`、`std::dict`、普通类属性、普通函数和方法的参数及返回类型、`std::func` 签名以及 `std::thread()` 入口都不能使用。可以传递或返回整个容器，声明中的类型必须完全匹配。例如，`std::vector<uint8>` 不能传给要求 `std::vector<int>` 的函数。
+
+写入时，编译器先检查 PHP 值类型，再按目标类型转换。只有原生属性与目标存储类型完全相同时才能省略转换，位宽相同但符号不同也需要转换。查询、更新和删除使用相同的键转换规则。将元素传给 ZendVM 或把容器转成 PHP 数组时，定宽整数键和值都变成 PHP `int`，`float32` 值变成 PHP `float`。
+
+定宽整数元素的复合赋值与原生类属性使用相同的规则。先按有符号 `int` 计算，再转换回元素类型。例如，`std::vector<uint64>` 的元素值为 `7` 时，执行 `$values[0] %= -3` 会写入 `1`。
+
+> **请自行保证数值范围、符号和精度。** 赋值、复制和导入数组时不会额外检查数值是否能无损转换。整数可能溢出、截断或改变符号。`uint64` 超过 `PHP_INT_MAX` 后读回可能为负数。`float32` 可能溢出或丢失精度，例如 `16777217.0` 可能变成 `16777216.0`。转回 `float` 也无法恢复丢失的精度。
+>
+> 转换还可能让不同的键指向同一项。例如 `std::map<uint8, int>` 中的 `1` 和 `257` 都会存为键 `1`，后写入的值会覆盖之前的值。
+
 ## 与 PHP Array 的转换
 
 当 std 容器赋值给普通变量时，会自动转换为 PHP Array：
@@ -343,6 +839,8 @@ $a = $b; // 编译失败
 
 使用完整的泛型类型声明参数和返回值。普通 Std 容器**按值传递 Box，共享底层 C++ 容器**。函数修改元素时，调用者可以看到修改。函数返回传入的容器时，原变量和接收返回值的变量仍共享内容，详见[双向修改示例](TYPE_ANNOTATIONS.md#传参和返回)。
 
+继承的可读写属性必须保留完整泛型类型。例如，父类的 `std::list<int>` 属性不能在子类中改成 `std::list<string>`。TypePHP 还禁止子类声明与父类私有属性同名的属性。
+
 下面的 `values()` 创建一个新容器。调用方持有返回的 Box，随后调用 `update()` 修改同一个容器。
 
 ```php
@@ -364,7 +862,7 @@ function main(): void
 }
 ```
 
-从已有 Box 恢复变量时可写 `$vector = $boxes['items']->toStdVector(Type::Int);`。容器的种类和类型必须匹配，否则抛出 `TypeError`。保存 Native Object 的容器通过 C++ 引用传递，不能通过 Box 恢复或按值返回。详见[存储与传递规则](TYPE_ANNOTATIONS.md)。
+从已有 Box 恢复变量时可写 `$vector = $boxes['items']->toStdVector<int>();`。已知的容器类型不匹配会在编译期报错。动态 Box 的实际类型不匹配时抛出 `TypeError`。保存 Native Object 的容器通过 C++ 引用传递，不能通过 Box 恢复或按值返回。详见[存储与传递规则](TYPE_ANNOTATIONS.md)。
 
 从 PHP 数组或已有 Box 创建独立容器时使用泛型构造表达式。`std::vector<int>($data)` 要求 PHP 数组满足 `array_is_list()`。`std::vector<int>($box)` 校验类型后复制向量。四种容器的规则见[运行时初始化](STD_CONTAINER_INITIALIZATION.md)。
 

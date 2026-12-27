@@ -138,10 +138,8 @@ final class NativeClassValidationTest extends \BaseTest
         $this->compile('native-class-attribute-trait.php');
     }
 
-    public function testRejectsNativeAttributeOnEnum(): void
+    public function testAcceptsNativeAttributeOnEnum(): void
     {
-        $this->expectException(\TypePhp\Exception\SyntaxError::class);
-        $this->expectExceptionMessage('Native can only be applied to named classes');
         $this->compile('native-class-attribute-enum.php');
     }
 
@@ -152,13 +150,18 @@ final class NativeClassValidationTest extends \BaseTest
         $this->compile('native-class-anonymous.php');
     }
 
-    public function testRejectsNativeClassDeclaredInStubFile(): void
+    public function testAcceptsNativeClassDeclaredInStubFile(): void
     {
-        $this->expectException(TestError::class);
-        $this->expectExceptionMessage(
-            '#[Native] cannot be used in .stub.php; Native class layout must be owned by the TypePHP compiler',
-        );
-        $this->compile('native-class-stub.stub.php');
+        global $translator;
+        $translator = \TypePhp\CompilerTest::create(TYPEPHP_ROOT_PATH);
+        $file = TYPEPHP_ROOT_PATH . '/phpunit/code/native-class-stub.stub.php';
+        $translator->addFiles([$file]);
+        $translator->prepareFile($file);
+        $class = $translator->getClassDef('StubNativePoint');
+        self::assertNotNull($class);
+        self::assertTrue($class->nativeObject);
+        self::assertNotNull($class->nativeStub);
+        self::assertFalse($class->nativeStub->isCxxNative());
     }
 
     public function testRejectsUntypedProperty(): void
@@ -177,13 +180,85 @@ final class NativeClassValidationTest extends \BaseTest
         self::assertStringNotContainsString('php::setStaticProperty("NativeStaticProperty"', $module);
     }
 
-    public function testRejectsUint64Property(): void
+    public function testAllowsUint64PropertyWithImplicitConversion(): void
     {
-        $this->expectException(\TypePhp\Exception\SyntaxError::class);
-        $this->expectExceptionMessage(
-            'Native property type `uint64` is not supported because it cannot be represented by php::Int',
-        );
-        $this->compile('native-class-uint64-property.php');
+        global $translator;
+
+        $compiler = \TypePhp\CompilerTest::create(TYPEPHP_ROOT_PATH);
+        $translator = $compiler;
+        $source = __DIR__ . '/../../code/native-class-uint64-property.php';
+        $compiler->addFiles([$source]);
+        $compiler->prepareFile($source);
+        $headerFile = $compiler->getIncludeDir() . '/php_native_cpp_class_func_decl.h';
+        $compiler->genFunctionDeclarations($headerFile);
+        $cppFile = $compiler->convertFile($source);
+
+        $header = file_get_contents($headerFile);
+        $code = file_get_contents($cppFile);
+        self::assertIsString($header);
+        self::assertIsString($code);
+        self::assertStringContainsString('uint64_t value = 0;', $header);
+        self::assertStringContainsString('uint64_t promoted = 0;', $header);
+        self::assertStringNotContainsString('uint64_t value{', $code);
+        self::assertStringNotContainsString('uint64_t promoted{', $code);
+    }
+
+    public function testFixedWidthLoweringOnlyAppliesToNativePropertiesAndPromotedParams(): void
+    {
+        $source = <<<'PHP'
+<?php
+class OrdinaryBoundary
+{
+    public uint64 $plain;
+}
+#[Native]
+final class NativeBoundary
+{
+    public uint64 $field;
+    public function __construct(public uint64 $promoted, uint64 $notPromoted) {}
+    public function method(uint64 $arg): uint64 { return $arg; }
+}
+PHP;
+        $parser = (new \TypePhp\Syntax\ParserFactory())->createForNewestSupportedVersion();
+        $statements = $parser->parse($source);
+        self::assertIsArray($statements);
+
+        $ordinary = $statements[0];
+        $native = $statements[1];
+        self::assertInstanceOf(\PhpParser\Node\Stmt\Class_::class, $ordinary);
+        self::assertInstanceOf(\PhpParser\Node\Stmt\Class_::class, $native);
+
+        \TypePhp\Transform\NativeClassAttributeLowering::lower($ordinary);
+        \TypePhp\Transform\NativeClassAttributeLowering::lower($native);
+        self::assertFalse(\TypePhp\Transform\NativeClassAttributeLowering::isNative($ordinary));
+        self::assertTrue(\TypePhp\Transform\NativeClassAttributeLowering::isNative($native));
+
+        // Visitor::enterNode() invokes lowerClass() only for #[Native] classes.
+        \TypePhp\Transform\NativePropertyTypeLowering::lowerClass($native);
+
+        $ordinaryProperty = $ordinary->stmts[0];
+        $nativeProperty = $native->stmts[0];
+        $constructor = $native->stmts[1];
+        $method = $native->stmts[2];
+        self::assertInstanceOf(\PhpParser\Node\Stmt\Property::class, $ordinaryProperty);
+        self::assertInstanceOf(\PhpParser\Node\Stmt\Property::class, $nativeProperty);
+        self::assertInstanceOf(\PhpParser\Node\Stmt\ClassMethod::class, $constructor);
+        self::assertInstanceOf(\PhpParser\Node\Stmt\ClassMethod::class, $method);
+
+        self::assertSame('uint64', $ordinaryProperty->type->toString());
+        self::assertSame('', \TypePhp\Transform\NativePropertyTypeLowering::getStorageType($ordinaryProperty));
+        self::assertSame('int', $nativeProperty->type->toString());
+        self::assertSame('uint64_t', \TypePhp\Transform\NativePropertyTypeLowering::getStorageType($nativeProperty));
+
+        $promoted = $constructor->params[0];
+        $notPromoted = $constructor->params[1];
+        self::assertSame('int', $promoted->type->toString());
+        self::assertSame('uint64_t', \TypePhp\Transform\NativePropertyTypeLowering::getStorageType($promoted));
+        self::assertSame('uint64', $notPromoted->type->toString());
+        self::assertSame('', \TypePhp\Transform\NativePropertyTypeLowering::getStorageType($notPromoted));
+        self::assertSame('uint64', $method->params[0]->type->toString());
+        self::assertSame('', \TypePhp\Transform\NativePropertyTypeLowering::getStorageType($method->params[0]));
+        self::assertSame('uint64', $method->returnType->toString());
     }
 
     public function testRejectsInheritanceAcrossObjectModels(): void
@@ -193,11 +268,23 @@ final class NativeClassValidationTest extends \BaseTest
         $this->compile('native-class-zend-inheritance.php');
     }
 
-    public function testRejectsStaticMethod(): void
+    public function testNativeStaticMethodHasNoReceiverOrZendWrapper(): void
     {
-        $this->expectException(TestError::class);
-        $this->expectExceptionMessage('Native class static methods are not supported');
-        $this->compile('native-class-static-method.php');
+        global $translator;
+        $translator = \TypePhp\CompilerTest::create(TYPEPHP_ROOT_PATH);
+        $source = TYPEPHP_ROOT_PATH . '/phpunit/code/native-class-static-method.php';
+        $translator->addFiles([$source]);
+        $translator->prepareFile($source);
+        $header = $translator->getIncludeDir() . '/php_static_native_decl.h';
+        $translator->genFunctionDeclarations($header);
+        $code = file_get_contents($translator->convertFile($source));
+        self::assertStringContainsString('static void create();', file_get_contents($header));
+        self::assertStringContainsString('void php_nativewithstaticmethod::create()', $code);
+        self::assertStringContainsString('php_nativewithstaticmethod::create();', $code);
+        self::assertStringNotContainsString('auto &this_', $code);
+        self::assertStringContainsString('php_directonly(', $code);
+        self::assertStringNotContainsString('ZEND_FUNCTION(directonly)', $code);
+        self::assertStringNotContainsString('ZEND_FN(directonly)', file_get_contents($translator->genExtension()));
     }
 
     public function testRejectsReadonlyPropertyUntilNativeWriteStateIsImplemented(): void
@@ -286,7 +373,7 @@ final class NativeClassValidationTest extends \BaseTest
     public function testRejectsReferencingStdContainerHoldingNativeObjects(): void
     {
         $this->expectException(TestError::class);
-        $this->expectExceptionMessage('Std containers holding Native objects cannot cross a PHP/ZendVM value boundary');
+        $this->expectExceptionMessage('Std containers cannot be passed by reference');
         $this->compile('native-class-std-container-reference.php');
     }
 
@@ -384,6 +471,13 @@ final class NativeClassValidationTest extends \BaseTest
         $this->expectException(TestError::class);
         $this->expectExceptionMessage('Native objects cannot be stored in PHP arrays');
         $this->compile('native-class-php-array.php');
+    }
+
+    public function testRejectsImplicitNativeObjectCaptureByCompact(): void
+    {
+        $this->expectException(TestError::class);
+        $this->expectExceptionMessage('Native objects cannot be stored in PHP arrays');
+        $this->compile('native-class-compact.php');
     }
 
     public function testRejectsNativeObjectStoredThroughDynamicGlobalsKey(): void
@@ -744,10 +838,8 @@ final class NativeClassValidationTest extends \BaseTest
         ], array_keys($constant->getValue()));
     }
 
-    public function testRejectsStaticMethodInjectedByTrait(): void
+    public function testAcceptsStaticMethodInjectedByTrait(): void
     {
-        $this->expectException(TestError::class);
-        $this->expectExceptionMessage('Native class static methods are not supported');
         $this->compile('native-class-trait-static-method.php');
     }
 

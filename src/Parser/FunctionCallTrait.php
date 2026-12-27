@@ -8,6 +8,7 @@
 namespace TypePhp\Parser;
 
 use TypePhp\Analysis\CompilationStatistics;
+use TypePhp\Entity\FunctionDef;
 use TypePhp\Type;
 
 use PhpParser\Node;
@@ -240,7 +241,8 @@ trait FunctionCallTrait
         if ($receiver instanceof Expr\Variable) {
             return $this->isStdContainer($this->parseIdentifier($receiver));
         }
-        return $receiver instanceof Expr\ArrayDimFetch && $this->isStdContainerExpr($receiver);
+        return $this->nativeEnumCasesClass($receiver) !== ''
+            || ($receiver instanceof Expr\ArrayDimFetch && $this->isStdContainerExpr($receiver));
     }
 
     protected function parsePipeOperator(Expr\BinaryOp\Pipe $expr): string
@@ -297,11 +299,237 @@ trait FunctionCallTrait
         return null;
     }
 
+    /** The handler can reuse fixed positional slots, including tracked local array references. */
+    private function canCallBuiltinDirectly(string $name, array $args): bool
+    {
+        // Zend's quick argument flags cover the first 12 slots (MAX_ARG_FLAG_NUM).
+        if ($this->isNanoMode() || $this->isWasiTarget() || count($args) > 12) {
+            return false;
+        }
+        foreach ($args as $index => $arg) {
+            if (!$arg instanceof Node\Arg || $arg->byRef || $arg->unpack || $arg->name !== null
+                || $this->isReferenceWrapperCall($arg->value)
+            ) {
+                return false;
+            }
+            if (!$this->isReferenceArgument($name, '', $index)) {
+                continue;
+            }
+            $arrayReference = $name === 'array_multisort' || ($index === 0 && in_array($name, [
+                'array_walk', 'array_walk_recursive', 'sort', 'rsort', 'asort', 'arsort',
+                'ksort', 'krsort', 'natsort', 'natcasesort',
+            ], true));
+            if (!$arrayReference || !$arg->value instanceof Expr\Variable || !is_string($arg->value->name)
+                || !$this->canPassBuiltinArrayRef($arg, $this->parseIdentifier($arg->value), $name, $index, $args)) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    /** On overflow the ordinary bridge must still diagnose a float write-back. */
+    private function inlineReferenceUpdate(Expr\FuncCall $call, string $native, array $update): ?string
+    {
+        if ($this->debug || $this->isWasiTarget() || !$call->getAttribute(self::ATTR_STATEMENT_EXPRESSION)
+            || count($call->args) !== 1 || !$call->args[0] instanceof Node\Arg
+            || $call->args[0]->name || $call->args[0]->unpack || $call->args[0]->byRef) {
+            return null;
+        }
+        $value = $call->args[0]->value;
+        if (!$value instanceof Variable || !is_string($value->name)
+            || !$this->hasLocalVar($local = $this->parseIdentifier($value))
+            || $this->getNativeScalarOperandType($value, $local) !== Type::INT) {
+            return null;
+        }
+        [$operation, $literal] = $update;
+        [$args, $before, $after] = $this->captureStmtLines(fn() => $this->parseNativeCallArgs($call->args, $native));
+        $result = $this->addTmpVar(Type::INT);
+        return 'if (UNEXPECTED(php::detail::' . $operation . '(' . $local . ', '
+            . $literal . $this->getPlatform()->getIntegerLiteralSuffix() . ', &' . $result . '))) {' . PHP_EOL
+            . $this->withIndentedBlock(fn() => $this->formatCapturedStmtLines($before)
+                . $this->getIndent() . self::PREFIX . $native . '(' . $args . ');' . PHP_EOL
+                . $this->formatCapturedStmtLines($after))
+            . $this->getIndent() . '} else { ' . $local . ' = ' . $result . '; }';
+    }
+
+    // Use the normal argument binder, including named argument reordering. A
+    // Variant on the left preserves PHP's promotion to double on overflow.
+    private function inlineIntegerBinaryLeaf(Expr\FuncCall $call, FunctionDef $function): ?string
+    {
+        if ($this->debug || $this->isWasiTarget() || $this->isNanoMode() || !$this->usesNativeScalarStorage(Type::INT)
+            || $function->sourceFile !== $this->file || count($call->args) !== count($function->argInfoList)) {
+            return null;
+        }
+        $params = [];
+        foreach ($call->args as $index => $arg) {
+            if (!$arg instanceof Node\Arg || $arg->unpack || $arg->byRef || !$this->isNativeIntegerValue($arg->value)) {
+                return null;
+            }
+            $params[] = 'php::Int p' . $index;
+        }
+        [$op, $left, $right] = $function->integerBinaryLeaf;
+        return '[](' . implode(', ', $params) . ') { return php::Var(p' . $left . ') ' . $op . ' p' . $right . '; }';
+    }
+
+    /** A callback that can throw, inspect its caller or enter PHP needs the Zend frame. */
+    protected function canCallPackedLeaf(Node\Stmt\Function_ $node, FunctionDef $function): bool
+    {
+        if ($this->bigintTypes || $this->decimalTypes || $node->attrGroups || count($node->stmts) !== 1
+            || !$node->stmts[0] instanceof Node\Stmt\Return_ || !$node->stmts[0]->expr
+            || !in_array($function->returnType, [Type::VAR, Type::INT], true)
+            || ($function->returnType === Type::INT && !$this->usesNativeScalarStorage(Type::INT))
+            || $function->returnTypeCheck || $function->hasMultiReturn()
+            || $function->callbackReturn || $function->containerReturn || !$function->argInfoList
+            || count($function->argInfoList) > 16) {
+            return false;
+        }
+        $parameters = [];
+        foreach ($function->argInfoList as $param) {
+            if ($param->type !== $function->returnType || $param->typeCheck || $param->byRef || $param->variadic
+                || $param->callbackSignature || $param->acceptsCallable || $param->stdContainer
+                || $param->typedArray || $param->declaredClass !== '') {
+                return false;
+            }
+            $parameters[$param->phpName] = true;
+        }
+        return $this->isIntegerLeafExpression($node->stmts[0]->expr, $parameters);
+    }
+
+    private function isIntegerLeafExpression(Expr $expr, array $parameters): bool
+    {
+        if ($expr instanceof Expr\BinaryOp\Plus || $expr instanceof Expr\BinaryOp\Minus
+            || $expr instanceof Expr\BinaryOp\Mul) {
+            return $this->isIntegerLeafExpression($expr->left, $parameters)
+                && $this->isIntegerLeafExpression($expr->right, $parameters);
+        }
+        return $expr instanceof Node\Scalar\Int_
+            || ($expr instanceof Variable && is_string($expr->name) && isset($parameters[$expr->name]));
+    }
+
+    /** Existing argument arrays must also pass the runtime packed-list checks. */
+    private function packedCallbackTarget(Expr\FuncCall $expr): ?string
+    {
+        if ($this->isWasiTarget() || $this->debug
+            || !$this->isContextBuiltinCall($expr, 'call_user_func_array', 2, 2)
+            || !$expr->args[0]->value instanceof Node\Scalar\String_
+            || !$expr->args[1]->value instanceof Expr\Variable
+            || !$this->isPureCompositionValue($expr->args[1]->value, Type::ARRAY)
+            || $this->context->getMaterializedExpression($expr->args[1]->value) !== null
+            || $this->context->getConstantLiteral($expr->args[1]->value->name) !== null
+            || $this->getTypedArrayDefinition($expr->args[1]->value) !== null) {
+            return null;
+        }
+        return $this->literalIntegerLeaf($expr->args[0]->value->value);
+    }
+
+    /**
+     * Prefer exact, local arithmetic leaves. A conditional assignment is
+     * only a hint: another branch or alias may since have changed the name.
+     */
+    private function guardedPackedCall(Expr\FuncCall $expr): ?string
+    {
+        if ($this->debug || $this->isWasiTarget() || $this->isNanoMode() || !$this->usesNativeScalarStorage(Type::INT)
+            || !$this->isContextBuiltinCall($expr, 'call_user_func_array', 2, 2)
+            || !($target = $expr->args[0]->value) instanceof Variable || !$this->isPureCompositionValue($target, Type::STR)
+            || !($list = $expr->args[1]->value) instanceof Expr\Array_ || !$list->items
+            || $this->context->getMaterializedExpression($list) !== null
+            || $this->context->getMaterializedExpression($target) !== null) {
+            return null;
+        }
+        $local = $this->parseIdentifier($target);
+        $targets = [];
+        foreach ($this->context->stringAlternatives[$local] ?? [] as $name) {
+            $native = $this->literalIntegerLeaf($name);
+            if ($native !== null && count($this->getFunction($native)->argInfoList) === count($list->items)) {
+                $targets[$name] = $native;
+            }
+        }
+        if (!$targets) {
+            return null;
+        }
+        foreach ($list->items as $item) {
+            if (!$item || $item->key || $item->byRef || $item->unpack || !$this->isPureNativeIntegerExpression($item->value)) {
+                return null;
+            }
+        }
+        $args = [];
+        foreach ($list->items as $item) {
+            $args[] = $this->parseExprAsValue($item->value);
+        }
+        $values = implode(', ', $args);
+        $code = '';
+        foreach ($targets as $name => $native) {
+            $code .= 'zend_string_equals(' . $local . '.str(), ' . $this->getLiteralString($name) . '.str())'
+                . ' ? php::Var(' . self::PREFIX . $native . '(' . $values . ')) : ';
+        }
+        return '(' . $code . 'php::call(' . $this->getFuncPtr('call_user_func_array')
+            . ', php::VarList{' . $local . ', php::detail::arrayFromIntegers({' . $values . '})}))';
+    }
+
+    private function literalIntegerLeaf(string $name): ?string
+    {
+        if ($name === '' || str_contains($name, "\0") || str_contains($name, '::')) {
+            return null;
+        }
+        $native = $this->findNativeFunction('\\' . ltrim($name, '\\'));
+        if (!$native) {
+            return null;
+        }
+        $function = $this->getFunction($native);
+        if ($function->nativeOnly || !$function->integerLeafCallback || !$function->exported || $function->sourceFile !== $this->file
+            || strcasecmp($name, $function->getNamespacedName()) !== 0) {
+            return null;
+        }
+        return $native;
+    }
+
+    private function directLocalFunctionCall(Expr\FuncCall $expr, string $name): ?string
+    {
+        // Keep the original Closure creation. The local-use analysis proves
+        // this binding cannot escape or change between creation and invocation.
+        $reference = $this->context->localFunctionReference($name);
+        if ($reference instanceof Expr\FuncCall && $reference->name instanceof Node\Name
+            && !$this->debug && !$this->isWasiTarget() && !$this->isNanoMode()) {
+            $builtin = strtolower($reference->name->toString());
+            $call = new Expr\FuncCall($reference->name, $expr->args, $expr->getAttributes());
+            if (in_array($builtin, ['strlen', 'strtolower', 'strtoupper', 'ucfirst', 'lcfirst'], true)
+                && $this->isContextBuiltinCall($call, $builtin, 1, 1)
+                && !$call->args[0]->byRef && $this->detectTypeOfExpr($call->args[0]->value) === Type::STR) {
+                $code = $this->parseFuncCallWithOptimizer($builtin, $call);
+                if ($code !== false) {
+                    return 'php::Var(' . $code . ')';
+                }
+            }
+        }
+        $native = $reference instanceof Expr\StaticCall
+            ? $reference->getAttribute('literalClosureTarget')
+            : $reference?->getAttribute('nativeCall');
+        if (!$native || $this->debug || $this->isWasiTarget() || !$this->hasFunction($native)) {
+            return null;
+        }
+        $function = $this->getFunction($native);
+        if (!$function->integerLeafCallback || !$function->exported || $function->sourceFile !== $this->file
+            || count($expr->args) !== count($function->argInfoList)) {
+            return null;
+        }
+        foreach ($expr->args as $arg) {
+            if (!$arg instanceof Node\Arg || $arg->name || $arg->unpack || $arg->byRef
+                || !$this->isNativeIntegerValue($arg->value)) {
+                return null;
+            }
+        }
+        return self::PREFIX . $native . '(' . $this->parseNativeCallArgs($expr->args, $native) . ')';
+    }
+
     protected function parseFuncCall(Expr\FuncCall $expr): string
     {
         $runtimeCallScope = null;
         $runtimeResultType = null;
+        $directBuiltin = false;
         $this->validateImmutableCall($expr);
+        if (($builtin = $this->constantBuiltinCall($expr)) !== null) {
+            $expr = $builtin;
+        }
         $normalized = $this->parseNormalizedBuiltinSyntax($expr);
         if ($normalized !== false) {
             return $normalized;
@@ -320,12 +548,25 @@ trait FunctionCallTrait
             if (isset($this->context->callbackSignatures[$localName])) {
                 return $this->parseSignedCallbackCall($expr, $localName, $this->context->callbackSignatures[$localName]);
             }
-            $nativeClosureCall = $this->parseNativeLocalClosureCall($expr, $localName);
+            if (($layout = $this->dynamicCallbackReferences($expr, $localName)) !== null) {
+                return $this->parseSignedCallbackCall($expr, $localName, $layout);
+            }
+            $nativeClosureCall = $this->parseNativeLocalClosureCall($expr, $localName)
+                ?? $this->directLocalFunctionCall($expr, $expr->name->name);
             if ($nativeClosureCall !== null) {
                 return $nativeClosureCall;
             }
         }
 
+        if ($expr->name instanceof Expr && !$expr->name instanceof Expr\Variable && !$expr->isFirstClassCallable()
+            && ($signature = $this->callbackValueSignature($expr->name)) !== null) {
+            if ($this->isNativeCallback($signature)) {
+                return $this->parseSignedCallbackCall($expr, '', $signature);
+            }
+            $target = $this->addTmpVar(Type::VAR);
+            $this->materializeStatementTemporary($target, $this->parseExprAsValue($expr->name));
+            return $this->parseSignedCallbackCall($expr, $target, $signature);
+        }
         $callableClass = $this->detectClassOfExpr($expr->name);
         if ($this->isNativeObjectClass($callableClass)) {
             if ($expr->isFirstClassCallable()) {
@@ -360,6 +601,14 @@ trait FunctionCallTrait
             if ($namedExit !== null) {
                 return $namedExit;
             }
+            if ($functionTarget['definitelyGlobal'] && $globalName === 'clone' && !$expr->isFirstClassCallable()) {
+                foreach ($expr->args as $index => $arg) {
+                    if (!$arg->unpack && ($arg->name?->name === 'object' || ($index === 0 && !$arg->name))) {
+                        $this->assertCloneableOperand($arg->value);
+                        break;
+                    }
+                }
+            }
             if ($functionTarget['definitelyGlobal']
                 && $globalName === 'clone'
                 && !$expr->isFirstClassCallable()
@@ -389,17 +638,32 @@ trait FunctionCallTrait
                 }
                 $this->checkNativeCallArgs($expr, $functionDef, $expr->args, $resolvedTarget);
                 if ($this->shouldUseDynamicCallForNativeArgs($nativeFn, $expr->args)) {
+                    if ($this->functionRequiresNativeAbi($functionDef)) {
+                        $this->fatalError($expr, 'Native ABI functions cannot use argument unpacking that requires dynamic dispatch');
+                    }
                     return $this->genRuntimeFunctionCall($this->getFuncPtr($resolvedTarget), $expr->args, $resolvedTarget);
                 }
                 try {
+                    if ($functionDef->throwFactory && ($throwTarget = $expr->getAttribute('localThrowTarget')) !== null) {
+                        return $throwTarget . ' = typephp_throw_to_catch(typephp_exception_' . $nativeFn . '('
+                            . $this->parseNativeCallArgs($expr->args, $nativeFn) . '))';
+                    }
                     $callee = $expr->getAttribute(self::ATTR_MULTI_RETURN_IMPL, false)
                         ? $this->getMultiReturnImplName($nativeFn)
                         : self::PREFIX . $nativeFn;
-                    $call = $callee . '(' . $this->parseNativeCallArgs($expr->args, $nativeFn) . ')';
+                    if ($functionDef->integerReferenceUpdate !== null
+                        && ($update = $this->inlineReferenceUpdate($expr, $nativeFn, $functionDef->integerReferenceUpdate)) !== null) {
+                        return $update;
+                    }
+                    if ($functionDef->integerBinaryLeaf !== null) {
+                        $callee = $this->inlineIntegerBinaryLeaf($expr, $functionDef) ?? $callee;
+                    }
+                    $args = $this->parseNativeCallArgs($expr->args, $nativeFn);
+                    $call = $callee . '(' . $this->nativeResultArguments($expr, $functionDef, $args) . ')';
                     if (!$expr->getAttribute(self::ATTR_MULTI_RETURN_IMPL, false)) {
                         $expr->setAttribute(self::ATTR_LOWERED_TYPE, $this->getNativeCallResultStorageType($functionDef));
                     }
-                    return $call;
+                    return $this->checkNativeStubResult($functionDef, $call);
                 } catch (PlaceHolder) {
                     return $this->genPlaceHolder($this->getLiteralString($resolvedTarget));
                 }
@@ -484,6 +748,10 @@ trait FunctionCallTrait
                 }
             }
             $canOptimizeBuiltinFallback = $functionTarget['definitelyGlobal'] || $nativeBuiltin;
+            if ($canOptimizeBuiltinFallback && $globalName === 'call_user_func_array'
+                && ($direct = $this->guardedPackedCall($expr)) !== null) {
+                return $direct;
+            }
             if ($canOptimizeBuiltinFallback && in_array($globalName, ['array_key_exists', 'key_exists'], true)) {
                 $typedKeyExists = $this->parseTypedArrayKeyExistsCall($expr);
                 if ($typedKeyExists !== null) {
@@ -509,6 +777,7 @@ trait FunctionCallTrait
                 strtolower($globalName),
             );
             if ($functionTarget['definitelyGlobal'] && $this->isInternalFunction($globalName)) {
+                $directBuiltin = $runtimeCallScope === null && $this->canCallBuiltinDirectly($globalName, $expr->args);
                 $returnType = Reflection::getFunction($globalName)?->getReturnType();
                 if ($returnType instanceof \ReflectionNamedType && !$returnType->allowsNull()) {
                     $runtimeResultType = $this->detectFuncCallReturnType($globalName);
@@ -529,43 +798,43 @@ trait FunctionCallTrait
             $placeHolder = $fn = $tmpVar;
             $name = '';
         }
-        // Capture a proven array result directly, without a Variant conversion.
-        if ($runtimeResultType === Type::ARRAY && $runtimeCallScope === null) {
-            try {
-                $args = $expr->args === [] ? '' : ', ' . $this->parseCallArgs($expr->args, $name);
-                $expr->setAttribute(self::ATTR_LOWERED_TYPE, Type::ARRAY);
-                return 'php::callArray(' . $fn . $args . ')';
-            } catch (PlaceHolder) {
-                return $this->genPlaceHolder($placeHolder);
-            }
-        }
-        if (empty($expr->args)) {
-            if ($name === '' && $runtimeCallScope === null) {
-                return 'typephp_call_cached(' . $fn . ', ' . $this->getFunctionCallCache() . ')';
-            }
-            $scopeArg = $runtimeCallScope === null ? '' : $runtimeCallScope . ', ';
-            return $this->convertRuntimeCallResult(
-                $runtimeResultType,
-                'php::call(' . $scopeArg . $fn . ')',
-            );
-        }
         try {
             if ($name === '' && $runtimeCallScope === null) {
                 if ($this->isVarExpr($expr->name) && $this->callArgumentsMayRebindTarget($expr->args, $expr->name)) {
                     $fn = $this->snapshotCallOperand($fn);
                 }
-                return 'typephp_call_cached(' . $fn . ', ' . $this->getFunctionCallCache() . ', '
-                    . $this->parseCallArgs($expr->args) . ')';
+                $fallback = 'typephp_call_cached(' . $fn . ', ' . $this->getFunctionCallCache();
+                $arguments = $expr->args ? $this->parseCallArgs($expr->args) : '';
+                if (!$this->isWasiTarget() && !$this->debug && $this->isVarExpr($expr->name)
+                    && $callableClass !== '' && $this->hasClass($callableClass)
+                    && !$expr->isFirstClassCallable()
+                    && ($targets = $this->guardedMethodTargets($callableClass, '__invoke', $expr->args))) {
+                    return $this->emitGuardedCall($fn, $targets, $fallback, $arguments);
+                }
+                return $fallback . ($arguments === '' ? '' : ', ' . $arguments) . ')';
             }
-            return $this->convertRuntimeCallResult(
-                $runtimeResultType,
-                $this->genRuntimeFunctionCall(
-                    $fn,
-                    $expr->args,
-                    $name,
-                    scope: $runtimeCallScope ?? '',
-                ),
-            );
+            $args = '';
+            if ($directBuiltin) {
+                $args = ', php::BuiltinArgs{{}, ' . $this->parseCallArgs($expr->args, $name) . '}';
+                if ($runtimeResultType === Type::STR) {
+                    $expr->setAttribute(self::ATTR_LOWERED_TYPE, Type::STR);
+                    return 'php::callString(' . $fn . $args . ')';
+                }
+            } elseif ($expr->args !== []) {
+                $args = ', ' . $this->parseCallArgs($expr->args, $name);
+            }
+            if ($runtimeResultType === Type::ARRAY && $runtimeCallScope === null) {
+                $expr->setAttribute(self::ATTR_LOWERED_TYPE, Type::ARRAY);
+                return 'php::callArray(' . $fn . $args . ')';
+            }
+            $scopeArg = $runtimeCallScope === null ? '' : $runtimeCallScope . ', ';
+            if ($name === 'call_user_func_array' && ($native = $this->packedCallbackTarget($expr)) !== null) {
+                $arity = count($this->getFunction($native)->argInfoList);
+                $array = $this->parseIdentifier($expr->args[1]->value);
+                return 'typephp_call_packed<' . self::PREFIX . $native . '>(' . $array
+                    . ', [&]() { return php::call(' . $fn . $args . '); }, std::make_index_sequence<' . $arity . '>{})';
+            }
+            return $this->convertRuntimeCallResult($runtimeResultType, 'php::call(' . $scopeArg . $fn . $args . ')');
         } catch (PlaceHolder) {
             return $this->genPlaceHolder($placeHolder);
         }

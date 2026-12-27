@@ -10,6 +10,10 @@ namespace TypePhp\Build;
 
 use Ajaxray\AnsiKit\AnsiTerminal;
 use Ajaxray\AnsiKit\Components\Progressbar;
+use TypePhp\Analysis\Reachability\FileReachabilityAnalyzer;
+use TypePhp\Analysis\Reachability\ReachabilityCache;
+use TypePhp\Analysis\Reachability\ReachabilityOptions;
+use TypePhp\Analysis\Reachability\ReachabilityResult;
 use TypePhp\Backend\CompilerFactory;
 use TypePhp\Exception\SyntaxError;
 use TypePhp\Exception\Unsupported;
@@ -22,6 +26,11 @@ use TypePhp\Platform\Windows;
 trait SourcePipelineTrait
 {
     use PreparedProjectCacheTrait;
+
+    private mixed $treeShakingRules = [];
+    private ?ReachabilityOptions $treeShakingOptions = null;
+    private ?ReachabilityResult $treeShakingResult = null;
+    private ?string $treeShakingBuildRoot = null;
 
     /** @var list<string> PHP files selected by embedded-files. */
     private array $embeddedPhpFiles = [];
@@ -464,6 +473,7 @@ trait SourcePipelineTrait
         );
         $sources = [$output];
         $embeddedArchive = EmbeddedArchive::empty($archive);
+        $renderer = new EmbeddedTableRenderer();
         if ($this->embeddedFiles !== [] || $opcodeFiles !== []) {
             $embeddedArchive = (new EmbeddedArchiveBuilder())->build(
                 $archive,
@@ -475,12 +485,7 @@ trait SourcePipelineTrait
                 $this->embeddedArchiveFile = $archive;
             } else {
                 $assembly = $this->getBuildDir() . '/embedded-files-' . $this->targetName . '.S';
-                $quotedArchive = json_encode($archive, JSON_UNESCAPED_SLASHES | JSON_THROW_ON_ERROR);
-                $section = $this->isMacos() ? '__TEXT,__const' : '.rodata';
-                $symbol = $this->isMacos()
-                    ? '_typephp_embedded_archive_start' : 'typephp_embedded_archive_start';
-                $asmCode = "# archive-sha256: {$embeddedArchive->hash}\n.section {$section}\n.globl {$symbol}\n.p2align 4\n{$symbol}:\n.incbin {$quotedArchive}\n";
-                $this->writeFile($assembly, $asmCode);
+                $this->writeFile($assembly, $renderer->renderAssembly($embeddedArchive, $this->isMacos()));
                 $this->generatedProjectSources[$assembly] = true;
                 $sources[] = $assembly;
             }
@@ -493,7 +498,7 @@ trait SourcePipelineTrait
 
         $this->writeFile(
             $output,
-            (new EmbeddedTableRenderer())->render(
+            $renderer->render(
                 $embeddedArchive,
                 $phpVersion,
                 $this->isWindows(),
@@ -527,6 +532,25 @@ trait SourcePipelineTrait
         // Command-line values have the highest precedence and therefore apply
         // only after a YAML project has loaded all included configuration.
         $this->applyCommandLineArguments();
+        // CLImate's defined() also scans program arguments after "--".
+        if ($this->climate->arguments->get('tree-shaking')) {
+            if (!$this->isBuildModeBin() || $this->sapiTargets !== ['embed']
+                || $this->isNanoPolicyMode() || $this->isWasiTarget()) {
+                $this->error('--tree-shaking requires bin mode with only the embed SAPI (no Nano or WASI)');
+            }
+            try {
+                $this->treeShakingOptions = new ReachabilityOptions($this->treeShakingRules, dirname($projectPath));
+            } catch (\InvalidArgumentException $exception) {
+                $this->error($exception->getMessage());
+            }
+            // Switch before --force and before any runtime or generated source is prepared.
+            $this->treeShakingBuildRoot ??= $this->getBuildDir();
+            $directory = $this->treeShakingBuildRoot . '/.typephp-tree-shaking';
+            $this->setBuildDir($directory . '/' . $this->targetName);
+            if (!is_file($directory . '/.generated')) {
+                AtomicFile::write($directory . '/.generated', "TypePHP build directory\n");
+            }
+        }
         $this->validateLoadedProjectConfiguration();
         if ($this->sapiEntryFile !== null) {
             $files = array_values(array_diff($files, [$this->sapiEntryFile]));
@@ -633,11 +657,20 @@ trait SourcePipelineTrait
     {
         $files = $this->getFiles($path);
         $this->prepareBuildEnvironment();
+        return $this->prepareProjectSources($files);
+    }
+
+    /** @param list<string> $files @return list<string> */
+    private function prepareProjectSources(array $files): array
+    {
         // A recursive source directory may contain a previous build.
         $runtimeDir = realpath($this->getBuildDir() . '/cache/runtime');
         if ($runtimeDir !== false) {
             $files = array_values(array_filter($files, static fn (string $file): bool =>
                 dirname(realpath($file) ?: $file) !== $runtimeDir));
+        }
+        if ($this->treeShakingOptions !== null) {
+            $files = $this->selectReachableFiles($files, $this->treeShakingOptions);
         }
         $preparedKey = $this->preparedProjectKey($files);
         if (!$this->restorePreparedProject($preparedKey)) {
@@ -647,6 +680,30 @@ trait SourcePipelineTrait
             $files = array_merge($files, $this->materializeAsyncRuntime());
         }
         return $this->finalizePreparedProject($files);
+    }
+
+    /** @param list<string> $files @return list<string> */
+    private function selectReachableFiles(array $files, ReachabilityOptions $options): array
+    {
+        $cache = new ReachabilityCache(
+            $this->getAstCache(),
+            $this->getBuildDir() . '/cache/reachability',
+            $this->getIncrementalGeneratorFingerprint(),
+            $this->climate->arguments->defined('force'),
+        );
+        try {
+            $result = (new FileReachabilityAnalyzer($cache, $options))->analyze(
+                $files, $this->embeddedPhpFiles, $this->projectObjectFiles !== [] || $this->linkLibs !== [],
+            );
+            if ($options->report) {
+                $result->writeReport($this->getBuildDir());
+            }
+        } catch (\InvalidArgumentException | \RuntimeException $exception) {
+            $this->error($exception->getMessage());
+        }
+        $this->output($result->summary(), 'lightBlue');
+        $this->treeShakingResult = $result;
+        return $result->files;
     }
 
     private const array ASYNC_SOURCES = [
@@ -1137,7 +1194,7 @@ trait SourcePipelineTrait
         // assigned exclusively in the convert phase.
         $declarationFiles = $this->getDeclarationInputFiles($files);
         $this->finalizeDeclarationExpressions($declarationFiles);
-        $this->finalizeRequestArrayDefaultMetadata();
+        $this->finalizeRuntimePropertyDefaults();
         $this->initializeDeclarationHeaderFiles($files);
         $this->restoreCleanIncrementalMetadata($files);
 
@@ -1315,6 +1372,57 @@ trait SourcePipelineTrait
         }
     }
 
+    /** External include trees require the native compiler's dependency report. */
+    private bool $hasNativeStubIncludes = false;
+
+    /** @return list<string> */
+    private function genNativeStubFiles(): array
+    {
+        $this->hasNativeStubIncludes = false;
+        $sources = [];
+        $headers = array_fill_keys($this->declarationHeaderFiles, true);
+        $headers[$this->getRuntimeDeclarationHeaderName()] = true;
+        $headers[$this->getAllDeclarationHeaderName()] = true;
+        foreach ($this->getNativeObjectClassesInDeclarationOrder() as $class) {
+            $stub = $class->nativeStub;
+            if ($stub === null) {
+                continue;
+            }
+            $name = $this->getNativeObjectCppName($class);
+            $file = $name . '.h';
+            if (isset($headers[$file])) {
+                $this->error("Native stub header name collision: $file");
+            }
+            $headers[$file] = true;
+            $header = '#pragma once' . PHP_EOL . '#include <phpx.h>' . PHP_EOL
+                . '#include <typephp_helper.h>' . PHP_EOL
+                . '#include <' . $this->getRuntimeDeclarationHeaderName() . '>' . PHP_EOL;
+            if ($class->extends !== '') {
+                $parent = $this->getClass($class->extends);
+                $dependency = $parent->nativeStub !== null
+                    ? $this->getNativeObjectCppName($parent) . '.h'
+                    : $this->getDeclarationHeaderFile($parent->sourceFile, true);
+                $header .= "#include <$dependency>" . PHP_EOL;
+            }
+            foreach ($stub->headers as $include) {
+                $this->hasNativeStubIncludes = true;
+                $header .= '#include ' . $include . PHP_EOL;
+            }
+            $header .= $this->nativeStubExceptionAdapter();
+            $header .= $this->genNativeObjectDeclarations(null, $class);
+            $runtime = $this->genNativeObjectRuntimeDefinition($class);
+            if ($stub->isCxxNative()) {
+                $source = $this->getBuildDir() . '/' . $name . '.gc.cc';
+                $this->writeFile($source, '#include <' . $file . '>' . PHP_EOL . $runtime);
+                $sources[] = $source;
+            } else {
+                $header .= $runtime;
+            }
+            $this->writeFile($this->getIncludeDir() . '/' . $file, $header);
+        }
+        return $sources;
+    }
+
     /** @return list<string> */
     private function finalizeProjectConversion(ProjectConversion $conversion): array
     {
@@ -1333,6 +1441,7 @@ trait SourcePipelineTrait
         $this->genDeclarationHeaders($files);
 
         $sourceFiles = $conversion->sourceFiles();
+        array_push($sourceFiles, ...$this->genNativeStubFiles());
         array_push($sourceFiles, ...$this->genClassArrayConstantLifecycleSources());
         $sourceFiles[] = $this->genExtension();
         if ($this->isSapiBuild()) {
@@ -1344,6 +1453,9 @@ trait SourcePipelineTrait
         }
         if ($this->isNanoMode() && $this->isBuildModeBin()) {
             $sourceFiles[] = $this->genNanoEntrypoint();
+        }
+        if ($this->treeShakingResult !== null) {
+            $this->treeShakingResult->verify($this->getSymbolUsesByFile());
         }
         $this->getStableIdRegistry()->flush();
         $this->saveIncrementalCompilationState($files);

@@ -11,12 +11,13 @@ namespace TypePhp\Generator;
 use PhpParser\Modifiers;
 use PhpParser\Node;
 use PhpParser\NodeTraverser;
-use PhpParser\NodeVisitor\NameResolver;
+use TypePhp\Syntax\NameResolver;
 use PhpParser\Parser;
 use PhpParser\PrettyPrinter;
 use TypePhp\Exception\SyntaxError;
 use TypePhp\Transform\CompileTimeAttribute;
 use TypePhp\Transform\CompileTimeAttributeRegistry;
+use TypePhp\Transform\NativeClassAttributeLowering;
 
 final class LibraryImportStubGenerator
 {
@@ -104,7 +105,7 @@ final class LibraryImportStubGenerator
         if ($this->hasNoExportAttribute($stmt)) {
             return null;
         }
-        if ($stmt instanceof Node\Stmt\Class_ && $this->hasNativeAttribute($stmt)) {
+        if ($stmt instanceof Node\Stmt\Class_ && NativeClassAttributeLowering::declaresNativeClass($stmt)) {
             $name = isset($stmt->namespacedName)
                 ? $stmt->namespacedName->toString()
                 : ($stmt->name?->toString() ?? '<anonymous>');
@@ -172,18 +173,6 @@ final class LibraryImportStubGenerator
         return null;
     }
 
-    private function hasNativeAttribute(Node\Stmt\Class_ $class): bool
-    {
-        foreach ($class->attrGroups as $group) {
-            foreach ($group->attrs as $attribute) {
-                if (CompileTimeAttribute::is($attribute, 'Native')) {
-                    return true;
-                }
-            }
-        }
-        return false;
-    }
-
     private function hasNoExportAttribute(Node $node): bool
     {
         if (!property_exists($node, 'attrGroups')) {
@@ -208,6 +197,10 @@ final class LibraryImportStubGenerator
         foreach ($node->attrGroups as $groupIndex => $group) {
             foreach ($group->attrs as $attributeIndex => $attribute) {
                 $definition = CompileTimeAttributeRegistry::get(CompileTimeAttribute::resolvedName($attribute));
+                // Imported functions must retain their direct-only ABI.
+                if ($node instanceof Node\Stmt\Function_ && CompileTimeAttribute::is($attribute, 'Native')) {
+                    continue;
+                }
                 if ($definition !== null && !$definition['preserve_in_library_stub']) {
                     unset($group->attrs[$attributeIndex]);
                 }

@@ -2,6 +2,7 @@
 /.cproject
 /.project
 /.settings
+/.vscode
 /logs
 /build
 /vendor
@@ -25,6 +26,8 @@
 *.wasm
 __pycache__
 /tpc
+/tools/installer/tpi
+/tools/installer/dist/
 tests/**/*.diff
 tests/**/*.exp
 tests/**/*.log

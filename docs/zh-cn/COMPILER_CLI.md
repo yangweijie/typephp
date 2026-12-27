@@ -8,7 +8,7 @@ TypePHP 提供与当前编译器参数同步的 Bash completion。当前终端�
 source <(./tpc --generate-completion=bash)
 ```
 
-从源码仓库开发时也可以直接执行 `source completions/tpc.bash`。
+从源码仓库开发时也可以直接执行 `source tools/completions/tpc.bash`。
 
 安装到当前用户并在后续 Bash 会话自动加载：
 
@@ -31,7 +31,7 @@ source "$HOME/.local/share/bash-completion/completions/tpc"
 项目 YAML、Python 源文件以及目录参数。`--` 之后是被编译程序自身的参数，补全器
 不会再把它们解释为 `tpc` 参数。
 
-发布包携带预生成的 `completions/tpc.bash`。此文件由同一个生成器产生，并有单元
+发布包携带预生成的 `tools/completions/tpc.bash`。此文件由同一个生成器产生，并有单元
 测试保证它与 `./tpc --generate-completion=bash` 的输出一致。
 
 本文档与 `src/Translator.php::showUsage()` 保持同步。使用：
@@ -75,6 +75,7 @@ bin/tpc.php app.php --dry --build-dir /tmp/typephp-build
 | `-f`, `--force` | 忽略 phpx misc 对象缓存，强制重新编译。 |
 | `--build-dir <dir>` | 生成的 C++ 和中间产物目录。 |
 | `--dry` | 只生成 C++，跳过编译与链接。 |
+| `--tree-shaking` | 从全局 `main()` 开始裁剪不可达的 PHP 文件。默认关闭，仅支持普通 `bin` + `embed`。 |
 | `--format` | 对生成代码运行 clang-format。 |
 | `--no-progress` | 不显示进度条，逐文件输出进度。 |
 | `--no-color` | 禁用彩色输出。 |
@@ -105,6 +106,26 @@ php-builder:
 宿主的 `PHP_ZTS` / `PHP_DEBUG`。目标与编译器的 PHP major/minor、ZTS、DEBUG
 必须一致，否则报错；release（补丁）版本不同只警告。详见 [PHP builder](LIBPHP_INSTALLER.md)。
 
+### 文件级可达性裁剪
+
+使用 `bin/tpc.php project.yml --tree-shaking --dry --job 1` 可以先检查生成的 C++ 清单。
+去掉 `--dry` 即可编译和链接。只有显式传入 `--tree-shaking` 才读取以下可选规则。
+
+```yaml
+tree-shaking:
+  scope: [./framework]
+  keep: [./framework/Events/Callbacks.php]
+  report: true
+```
+
+`scope` 限定可裁剪范围，省略时覆盖所有普通 PHP 源文件。范围外的文件和 `keep`
+指定的文件或目录会连同依赖保留。路径相对项目文件解析，不能恢复已被 `ignore` 排除的文件。
+一个文件中的所有方法都参与依赖分析。遇到无法确定的动态调用或外部原生入口时会回退到全量构建。
+
+裁剪构建使用 `<build-dir>/.typephp-tree-shaking/<target>/`。开启 `report` 后，
+可在该目录的 `reports/reachability.json` 中查看保留路径、裁剪清单和回退原因。
+详见[文件级可达性裁剪设计](FILE_LEVEL_TREE_SHAKING.md)。
+
 ## 目标和工具链
 
 | 选项 | 说明 |
@@ -121,6 +142,27 @@ php-builder:
 `--php-version` 控制解析器接受的源码语法，也用于 `project.yml` 中依据 `PHP_VERSION` / `PHP_VERSION_ID` 选择源文件。它不负责选择链接的 PHP 安装目录。
 
 TypePHP 和 PHPX 的最低运行时版本均为 PHP 8.4。未启用 php-builder 时，`--php-version` 与实际链接的 `libphp.so` 不要求小版本完全相同，但两者都必须为 PHP 8.4 或更高版本。启用 php-builder 时，所选 PHP 分支必须与运行编译器的 PHP major/minor 一致。
+
+### 在 Windows 上使用 clang-cl
+
+Windows 默认使用 MSVC。要改用 LLVM，请打开 Visual Studio 的 x64 开发者命令行，确认
+`PATH` 中能找到 `clang-cl.exe`，再执行 `tpc project.yml --compiler clang-cl`。
+也可以在 `project.yml` 中指定编译器。
+
+```yaml
+cpp-compiler: clang-cl
+cxx-std: c++20
+```
+
+请保留 Visual Studio Build Tools 和 Windows SDK。clang-cl 沿用 MSVC 的 ABI、动态运行库
+（`/MD`）和 `link.exe`，可以复用 MSVC 编译的 PHP 和 PHPX 库。
+项目中的 C 和 C++ 源文件通过 Clang 生成的依赖文件参与增量编译。
+
+- 默认使用 C++17。选择 C++20、C++23（`c++2b`）或 C++26（`c++2c`）时，安装的 LLVM
+  需支持相应的标准。`c++latest` 使用当前驱动提供的最新标准。
+- 此后端不支持 `--lto` 和 `lto: true`。需要 MSVC 链接时优化时，请使用 `cl`。
+- 编译器会原样传递自定义参数。请将 YAML 列表项对齐，避免多出单独的 `-`，
+  否则 clang-cl 会尝试从标准输入读取源码。
 
 ## C++ 编译和链接参数
 
@@ -225,6 +267,43 @@ embedded-files:
 构建时需要匹配的 PHP CLI 和 OPcache；运行时不需要 PHP CLI、OPcache、Composer
 安装或磁盘 vendor。完整用法和限制见
 [将 PHP 依赖嵌入可执行文件](EMBEDDED_FILES.md)。
+
+## Windows 应用清单
+
+Windows 应用清单用顶层 `manifest` 指定，与 `resource` 同级。编译器以项目目录解析相对路径，检查文件存在后将清单嵌入可执行文件的 `RT_MANIFEST` 资源。无需同时提供图标。
+
+```yaml
+manifest: assets/app.manifest
+resource:
+  icon: assets/app.ico
+```
+
+## 原生项目 project.xml
+
+将 PHP、C 和 C++ 源文件一起构建为 Nano 程序时，可把 `project.xml` 直接交给编译器。运行编译器的 PHP 需要 `ext-dom`。PHP 源文件遵循 Nano 的能力限制。
+
+例如，把入口 `main.php` 和辅助函数文件 `helper.c` 放在项目目录中，再创建以下 `project.xml`。
+
+```xml
+<project mode="native" name="demo">
+  <target>native</target>
+  <build-type>release</build-type>
+  <sources>
+    <source>main.php</source>
+    <source>helper.c</source>
+  </sources>
+  <output>demo</output>
+</project>
+```
+
+```shell
+php vendor/bin/tpc.php project.xml --build-dir build/demo --run
+```
+
+- 根元素须为 `<project mode="native">`。至少提供一个存在的 `<source>`，路径相对于 XML 文件，扩展名可以是 `.php`、`.c`、`.cc`、`.cpp` 或 `.cxx`。只用 PHP 时删掉示例中的 `helper.c` 行。
+- `target` 可选 `native`（默认）或 `wasip2`。`build-type` 可选 `release`（默认）或 `debug`。`compiler` 和 `c-compiler` 分别指定 C++ 和 C 编译器。
+- `build-dir` 默认是 `build/native-<target>`。相对的 `output` 路径以构建目录为基准，示例生成 `build/demo/demo`。
+- 请把 XML 路径放在选项前。这个入口只接受一个项目文件，支持 `--build-dir`、`--proxy` 和 `--run`（`-r`）。运行 `wasip2` 产物需要 Wasmtime。不要混用普通 YAML 项目的其他选项。
 
 ## 查看权威帮助
 

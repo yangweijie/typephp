@@ -9,6 +9,7 @@
 | 英文术语 | 中文 | 在 TypePHP 中的含义 |
 | --- | --- | --- |
 | **Native Class** | 原生类 | 用 `#[Native]` 声明的类。编译器生成固定布局的 C++ 类型，只有 TypePHP AOT 代码能使用它。Zend 类表中没有对应的 `zend_class_entry`。 |
+| **Native Enum** | 原生枚举 | 用 `#[Native]` 声明的枚举。按值传递，使用紧凑的 C++ 枚举编号，无需对象分配或 GC。只在 AOT 代码中可用。 |
 | **Native Object** | 原生对象 | Native Class 的实例。生成的代码用具体类型的 C++ 指针传递对象身份。它没有 `zval` 表示，不能放入 Zend Array、PHPX Box 或 `mixed`。旧文档中的 **Native Class Object** 也指这种实例。 |
 | **Zend Class** | Zend 类 | 在 Zend Engine 中注册、具有 `zend_class_entry` 的类。包括普通 TypePHP 类、PHP 脚本声明的类和扩展注册的 PHP 类。 |
 | **Zend Object** | Zend 对象 | Zend Class 的实例。底层由 `zend_object` 表示，PHPX 可用 `php::Object` 或 `php::Var` 持有它。PHP 的 `object` 类型指这类对象。 |
@@ -22,7 +23,7 @@
 | 英文术语 | 中文 | 在 TypePHP 中的含义 |
 | --- | --- | --- |
 | **Std Container** | Std 容器 | TypePHP 的四种 C++ 容器，分别对应 `std::array<T, N>`、`std::vector<T>`、`std::map<K, V>`、`std::orderedMap<K, V>`。元素可以是标量、Zend Object 或 Native Object 等受支持的类型。 |
-| **Native Container** | 原生容器 | 上述 Std 容器中直接保存 Native Object 指针的子集。所有者登记容器 GC 根。匹配的 AOT 函数或方法通过 C++ 引用访问同一容器。 |
+| **Native Container** | 原生容器 | 上述 Std 容器中直接保存 Native Object 指针的子集。局部和静态容器登记 GC 根，实例容器由所属对象追踪。匹配的 AOT 函数或方法通过 C++ 引用访问同一容器。 |
 | **Zend Array** | Zend 数组、PHP 数组 | PHP 的 `array`，底层是 `zend_array`，PHPX 用 `php::Array` 封装。元素以 `zval` 存储，遵循 PHP 数组的写时复制语义。 |
 | **Typed PHP Array** | 强类型 PHP 数组 | 带有 `std::list<T>` 或 `std::dict<K, V>` 键值类型约束的 Zend Array。 |
 | **PHPX Box** | PHPX 盒装值 | 通过 Zend resource 持有 C++ 值的机制。普通 Std 容器局部变量和高精度数值可使用 Box。Native Container 不能装入 Box。 |
@@ -75,7 +76,7 @@ class Registry
 | **RC / Zend GC** | Zend 通过引用计数管理字符串、数组和对象等值的生命周期，循环垃圾收集器处理不可达的循环引用。 |
 | **COW**（Copy-on-Write，写时复制） | PHP 数组按值赋值后可以共享底层存储，发生写入时按需分离。 |
 | **Native Heap / Native GC** | Native Heap 存放堆分配的 Native Object。Native GC 从根出发追踪对象间的指针，回收不可达的对象。 |
-| **GC Root**（GC 根） | 垃圾回收器开始追踪的入口。原生对象指针槽可以是根，Native Container 通过容器根追踪当前元素。静态属性槽本身由请求管理。 |
+| **GC Root**（GC 根） | 垃圾回收器开始追踪的入口。原生对象指针槽可以是根，局部和静态 Native Container 通过容器根追踪当前元素。静态属性槽本身由请求管理。 |
 | **RINIT / RSHUTDOWN** | PHP 扩展的请求初始化和关闭阶段。Native Container 静态属性在每个请求重新登记根，在 `php::request_shutdown()` 返回后清空键和值。同一 PHP-FPM worker 可复用容器并保留部分容量。 |
 
 ## 相关文档

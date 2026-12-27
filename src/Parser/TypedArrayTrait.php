@@ -44,6 +44,9 @@ trait TypedArrayTrait
             if (!$arg instanceof Node\Arg || $arg->name !== null || $arg->unpack || $arg->byRef) {
                 $this->fatalError($arg, 'Typed arrays require positional type arguments');
             }
+            if (($storage = $this->stdFixedWidthType($arg->value)) !== null) {
+                $this->fatalError($arg, "std::{$kind} does not support fixed-width type {$storage}");
+            }
         }
         $key = $kind === 'list' ? Type::INT : $this->parseStdMapKeyType($args[0]->value, 'std::dict');
         $value = $this->parseStdValueTypeInfo($args[$count - 1]->value, 'std::' . $kind);
@@ -71,21 +74,25 @@ trait TypedArrayTrait
 
     protected function getTypedArrayDefinition(NodeAbstract $expr): ?array
     {
+        if ($expr instanceof Expr && ($values = $this->selectionValues($expr)) !== null) {
+            $common = null;
+            foreach ($values as $value) {
+                $def = $this->getTypedArrayDefinition($value);
+                if ($def === null || ($common !== null && $def !== $common)) {
+                    return null;
+                }
+                $common = $def;
+            }
+            return $common;
+        }
         if ($expr instanceof Expr\ErrorSuppress) {
             return $this->getTypedArrayDefinition($expr->expr);
         }
         if ($expr instanceof Expr\Assign || $expr instanceof Expr\AssignRef) {
             return $this->getTypedArrayDefinition($expr->expr);
         }
-        if ($expr instanceof Expr\MethodCall && $expr->name instanceof Node\Identifier) {
-            $kind = match ($expr->name->name) {
-                'toStdList' => 'list',
-                'toStdDict' => 'dict',
-                default => null,
-            };
-            if ($kind !== null) {
-                return $this->parseTypedArrayDefinition($kind, $expr->args, $expr);
-            }
+        if ($expr instanceof Expr\MethodCall && $expr->hasAttribute(GenericLowering::ARRAY_CONVERSION)) {
+            return $this->parseStdContract($expr->getAttribute(GenericLowering::ARRAY_CONVERSION));
         }
         if ($expr instanceof Expr\StaticCall && $expr->class instanceof Node\Name
             && $expr->name instanceof Node\Identifier && $this->isStdClassExpr($expr->class)
@@ -103,8 +110,7 @@ trait TypedArrayTrait
 
     protected function parseTypedArrayConversionCall(Expr\MethodCall $call): string
     {
-        $kind = $call->name->toString() === 'toStdList' ? 'list' : 'dict';
-        $definition = $this->parseTypedArrayDefinition($kind, $call->args, $call);
+        $definition = $this->parseStdContract($call->getAttribute(GenericLowering::ARRAY_CONVERSION));
         if ($this->isVarExpr($call->var)) {
             $this->assertStdContainerDoesNotEscapeNativeObjects($call, $this->parseIdentifier($call->var));
         }
@@ -183,6 +189,9 @@ trait TypedArrayTrait
         while ($expr instanceof Expr\ArrayDimFetch) {
             $expr = $expr->var;
         }
+        if ($expr instanceof Expr && $this->boxedContract($expr) !== null) {
+            $this->fatalError($expr, 'Std containers cannot be passed by reference');
+        }
         if ($this->getTypedArrayDefinition($expr) !== null || $this->getTypedArrayPropertyDefinition($expr) !== null) {
             $this->fatalError($expr, 'Typed arrays cannot escape through std::ref(), toRef(), or element references');
         }
@@ -250,10 +259,14 @@ trait TypedArrayTrait
         if ($this->isNativeObjectClass($this->detectClassOfExpr($expr))) {
             $this->fatalError($expr, 'Native objects cannot be stored in typed PHP arrays');
         }
-        if ($key && $actual === Type::VAR) {
-            // Dynamic keys need a strict check, not a coercing conversion.
-            // These are internal PHPX helpers, not user keyword methods.
-            return ($expected === Type::INT ? 'php::toIntExact(' : 'php::toStringExact(') . $code . ')';
+        if ($expected !== Type::VAR && $this->isNull($expr)) {
+            $this->fatalError($expr, 'Typed array ' . ($key ? 'key' : 'value') . ' must have type ' . $expected);
+        }
+        if (!$key && $expected === Type::FLOAT && $actual === Type::INT) {
+            return $this->convertFloatExpr($code);
+        }
+        if ($actual === Type::VAR) {
+            return $this->checkedGenericValue($expected, $class, $code);
         }
         if (!$key && $expected === Type::VAR) {
             return $code;
@@ -283,29 +296,6 @@ trait TypedArrayTrait
         return $this->convertExprFromType($def['type'], $code);
     }
 
-    /**
-     * Whole-property replacement and dynamic Zend writes can bypass the
-     * annotation. Check only the element being consumed; no array scan or
-     * trusted contract is attached to a copy of the property.
-     */
-    protected function convertTypedArrayPropertyValue(string $type, string $class, string $code): string
-    {
-        $helper = match ($type) {
-            Type::INT => 'php::toIntExact',
-            Type::FLOAT => 'php::toFloatExact',
-            Type::BOOL => 'php::toBoolExact',
-            Type::STR => 'php::toStringExact',
-            Type::ARRAY => 'php::toArrayExact',
-            Type::OBJECT => 'php::toObjectExact',
-            default => null,
-        };
-        if ($helper === null) {
-            return $code;
-        }
-        $expectedClass = $class !== '' ? ', ' . $this->getClassEntryPtr($class) : '';
-        return $helper . '(' . $code . $expectedClass . ')';
-    }
-
     protected function parseTypedArrayPropertyRead(Expr\ArrayDimFetch $expr, array $definition): string
     {
         $property = $expr->var;
@@ -322,7 +312,7 @@ trait TypedArrayTrait
         $array = $this->parseIdentifier($property);
         $value = $this->parenthesizeOpenOperand($array) . '.offsetGet(' . $key . ')';
         $expr->setAttribute(self::ATTR_LOWERED_TYPE, $definition['type']);
-        return $this->convertTypedArrayPropertyValue($definition['type'], $definition['class'] ?? '', $value);
+        return $this->checkedGenericValue($definition['type'], $definition['class'] ?? '', $value);
     }
 
     /**
@@ -444,6 +434,17 @@ trait TypedArrayTrait
             if ($target === null) {
                 continue;
             }
+            // PHP normalizes numeric string keys to integers. Recover the
+            // declared key type here, without changing PHPX or array storage.
+            $read = $iterator . '.' . $part . '()';
+            $value = $property && ($part === 'value' || $type === Type::INT)
+                ? $this->checkedGenericValue($type, $class, $read)
+                : $this->convertExprFromType($type, $read);
+            if ($this->isTypedForeachTarget($target)) {
+                [$slot, $write] = $this->typedForeachBinding($target, $type, $class);
+                $assignments .= $this->getIndent() . '    ' . $slot . ' = ' . $value . ';' . PHP_EOL . $write;
+                continue;
+            }
             if (!$this->isVarExpr($target)) {
                 $this->fatalError($target, 'Typed array foreach requires simple typed key/value variables');
             }
@@ -462,12 +463,6 @@ trait TypedArrayTrait
                     $this->addObject($name, $class);
                 }
             }
-            // PHP normalizes numeric string keys to integers. Recover the
-            // declared key type here, without changing PHPX or array storage.
-            $read = $iterator . '.' . $part . '()';
-            $value = $property && ($part === 'value' || $type === Type::INT)
-                ? $this->convertTypedArrayPropertyValue($type, $class, $read)
-                : $this->convertExprFromType($type, $read);
             $assignments .= $this->getIndent() . '    ' . $name . ' = ' . $value . ';' . PHP_EOL;
         }
         $scope = $this->class ? $this->getLocalClassEntryPtr($this->getFullClassName()) : 'nullptr';
@@ -522,6 +517,9 @@ trait TypedArrayTrait
             $this->assertTypedArrayReferenceForbidden($expr);
         }
         $def = $this->getTypedArrayDefinition($expr);
+        if ($parameter?->stdContainer !== null && !$this->isStdContainerType($parameter->type)) {
+            $this->selectedBoxContract($expr, $parameter->stdContainer);
+        }
         $expected = $parameter?->typedArray;
         if ($expected !== null && $def !== $expected) {
             $this->fatalError($arg, 'Typed array parameter requires an identical list/dict contract');
@@ -563,7 +561,7 @@ trait TypedArrayTrait
 
     protected function functionRequiresNativeAbi(\TypePhp\Entity\FunctionDef $function): bool
     {
-        return $function->containerReturn !== null
+        return $function->nativeOnly || $function->containerReturn !== null || $function->callbackReturn !== null
             || $this->functionUsesNativeObject($function) || $this->functionUsesTypedParameters($function);
     }
 }

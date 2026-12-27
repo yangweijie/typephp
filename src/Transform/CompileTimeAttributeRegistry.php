@@ -14,6 +14,7 @@ final class CompileTimeAttributeRegistry
 {
     public const TARGET_CLASS = 'class';
     public const TARGET_NAMED_CLASS = 'named_class';
+    public const TARGET_ENUM = 'enum';
     public const TARGET_CLASS_LIKE = 'class_like';
     public const TARGET_FUNCTION = 'function';
     public const TARGET_METHOD = 'method';
@@ -28,6 +29,8 @@ final class CompileTimeAttributeRegistry
     public const ARGUMENTS_VALIDATE = 'validate';
     public const ARGUMENTS_WASM_EXPORT = 'wasm_export';
     public const ARGUMENTS_STD_CONTAINER = 'std_container';
+    public const ARGUMENTS_CXX_TYPE = 'cxx_type';
+    public const ARGUMENTS_CXX_INCLUDE = 'cxx_include';
 
     public const PHASE_PREPROCESS = 'preprocess';
     public const PHASE_ENTER = 'enter';
@@ -76,7 +79,11 @@ final class CompileTimeAttributeRegistry
             ];
         };
 
-        $add('Native', [self::TARGET_NAMED_CLASS], 'Native can only be applied to named classes', self::ARGUMENTS_NONE, self::PHASE_PREPROCESS, false);
+        $add('Native', [self::TARGET_NAMED_CLASS, self::TARGET_ENUM, self::TARGET_FUNCTION],
+            'Native can only be applied to named classes, enums or functions', self::ARGUMENTS_NONE, self::PHASE_PREPROCESS, false);
+        $add('CxxInclude', [self::TARGET_NAMED_CLASS], 'CxxInclude requires a named Native stub class', self::ARGUMENTS_CXX_INCLUDE, self::PHASE_PREPROCESS, false);
+        $add('CxxExtends', [self::TARGET_NAMED_CLASS], 'CxxExtends requires a named Native stub class', self::ARGUMENTS_CXX_TYPE, self::PHASE_PREPROCESS, false);
+        $add('CxxType', [self::TARGET_DECLARED_PROPERTY], 'CxxType requires a declared instance property', self::ARGUMENTS_CXX_TYPE, self::PHASE_PREPROCESS, false);
         $add('MethodsFor', [self::TARGET_NAMED_CLASS], 'MethodsFor can only be applied to classes', self::ARGUMENTS_METHODS_FOR, self::PHASE_PREPROCESS);
         $add('NoExport', [self::TARGET_CLASS_LIKE, self::TARGET_FUNCTION, self::TARGET_METHOD], 'NoExport can only be applied to classes, functions, or methods', self::ARGUMENTS_NONE, self::PHASE_PREPROCESS, false);
         $add('WasmExport', [self::TARGET_FUNCTION], 'WasmExport can only be applied to named functions', self::ARGUMENTS_WASM_EXPORT, self::PHASE_PREPROCESS, false);
@@ -106,8 +113,9 @@ final class CompileTimeAttributeRegistry
             'Generic containers require a parameter or property', self::ARGUMENTS_STD_CONTAINER, self::PHASE_PREPROCESS);
         $add(GenericLowering::RETURN_ATTRIBUTE, [self::TARGET_FUNCTION, self::TARGET_METHOD],
             'StdReturn requires a named function or method', self::ARGUMENTS_STD_CONTAINER, self::PHASE_PREPROCESS);
-        $add(GenericLowering::SIGNATURE_ATTRIBUTE, [self::TARGET_PARAMETER],
-            'StdSignature requires a callback parameter', self::ARGUMENTS_STD_CONTAINER, self::PHASE_PREPROCESS,
+        $add(GenericLowering::SIGNATURE_ATTRIBUTE,
+            [self::TARGET_PARAMETER, self::TARGET_FUNCTION, self::TARGET_METHOD, self::TARGET_DECLARED_PROPERTY],
+            'StdSignature requires a callback parameter, result or property', self::ARGUMENTS_STD_CONTAINER, self::PHASE_PREPROCESS,
             true, [GenericLowering::CONTAINER_ATTRIBUTE]);
 
         return $definitions;

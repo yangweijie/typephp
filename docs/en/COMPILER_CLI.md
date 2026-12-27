@@ -8,7 +8,7 @@ TypePHP provides Bash completion that is kept in sync with the current compiler 
 source <(./tpc --generate-completion=bash)
 ```
 
-When developing from the source repository, you can also run `source completions/tpc.bash` directly.
+When developing from the source repository, you can also run `source tools/completions/tpc.bash` directly.
 
 To install it for the current user and have it auto-loaded in subsequent Bash sessions:
 
@@ -31,7 +31,7 @@ The completion supports build options, WASM profiles, build modes, PHP/C++ versi
 project YAML, Python source files, and directory arguments. Everything after `--` is treated as arguments of the compiled program itself, and the completer
 does not interpret them as `tpc` arguments anymore.
 
-Release packages ship a pre-generated `completions/tpc.bash`. This file is produced by the same generator, with unit
+Release packages ship a pre-generated `tools/completions/tpc.bash`. This file is produced by the same generator, with unit
 tests ensuring it matches the output of `./tpc --generate-completion=bash`.
 
 This document is kept in sync with `src/Translator.php::showUsage()`. Usage:
@@ -75,6 +75,7 @@ bin/tpc.php app.php --dry --build-dir /tmp/typephp-build
 | `-f`, `--force` | Ignore the phpx misc object cache and force recompilation. |
 | `--build-dir <dir>` | Directory for generated C++ and intermediate artifacts. |
 | `--dry` | Only generate C++, skipping compilation and linking. |
+| `--tree-shaking` | Prune unreachable PHP files starting at global `main()`. Off by default. Only supported for a regular `bin` target with the embed SAPI alone. |
 | `--format` | Run clang-format on the generated code. |
 | `--no-progress` | Do not show the progress bar; output progress per file. |
 | `--no-color` | Disable colored output. |
@@ -109,6 +110,21 @@ the host's `PHP_ZTS` / `PHP_DEBUG` when omitted. The target and compiler must
 match in PHP major/minor, ZTS, and DEBUG; mismatches fail the build. A different
 release (patch) version only warns. See [PHP builder](LIBPHP_INSTALLER.md).
 
+### File-level tree shaking
+
+Run `bin/tpc.php project.yml --tree-shaking --dry --job 1` to inspect the list of generated C++ files. Remove `--dry` to compile and link. Only an explicit `--tree-shaking` enables the following optional settings.
+
+```yaml
+tree-shaking:
+  scope: [./framework]
+  keep: [./framework/Events/Callbacks.php]
+  report: true
+```
+
+`scope` limits pruning to the listed paths. By default, all ordinary PHP source files are eligible. Files outside the scope and paths in `keep` retain their dependencies. Paths are relative to the project file. These rules cannot restore files excluded by `ignore`. Analysis considers every method in each file. Unresolved dynamic calls or external native entry points can trigger a full build.
+
+Pruned builds use `<build-dir>/.typephp-tree-shaking/<target>/`. Enable `report` to inspect retained and removed paths and fallback reasons in `reports/reachability.json` under that directory. See [file-level tree shaking](https://github.com/swoole/typephp-docs/blob/master/en/tree-shaking.md).
+
 ## Target and Toolchain
 
 | Option | Description |
@@ -125,6 +141,28 @@ release (patch) version only warns. See [PHP builder](LIBPHP_INSTALLER.md).
 `--php-version` controls the source syntax accepted by the parser and is also used in `project.yml` to select source files based on `PHP_VERSION` / `PHP_VERSION_ID`. It is not responsible for choosing the PHP installation directory to link against.
 
 The minimum runtime version for both TypePHP and PHPX is PHP 8.4. Without php-builder, `--php-version` and the actually linked `libphp.so` do not need to match exactly in minor version, but both must be PHP 8.4 or higher. With php-builder, the selected PHP branch must match the major/minor version of the PHP running the compiler.
+
+### Building with clang-cl on Windows
+
+Windows uses MSVC by default. To build with LLVM, open an x64 Visual Studio developer
+shell, make sure `clang-cl.exe` is on `PATH`, and run `tpc project.yml --compiler clang-cl`.
+You can also select the compiler in `project.yml`.
+
+```yaml
+cpp-compiler: clang-cl
+cxx-std: c++20
+```
+
+TypePHP uses the MSVC ABI, the dynamic CRT (`/MD`), and Microsoft's `link.exe`.
+Keep the Visual Studio Build Tools and Windows SDK installed. You can use the same
+PHP and PHPX libraries as an MSVC build. External C and C++ sources use Clang
+dependency files for incremental builds.
+
+- C++17 is the default. C++20, C++23 (`c++2b`) and C++26 (`c++2c`) require a
+  driver that supports the selected revision. `c++latest` follows the installed driver.
+- `--lto` and `lto: true` are unsupported with this backend. Use `cl` for MSVC LTO.
+- TypePHP passes custom flags through unchanged. Keep each YAML list item at
+  the same indentation. A stray `-` tells clang-cl to read from standard input.
 
 ## C++ Compilation and Link Arguments
 
@@ -233,6 +271,43 @@ The build needs matching PHP CLI and OPcache installations. The runtime does
 not need PHP CLI, OPcache, Composer installation, or a disk vendor tree. See
 [Embedding PHP Dependencies in an Executable](EMBEDDED_FILES.md) for the full
 workflow and limitations.
+
+## Windows application manifest
+
+Use the top-level `manifest` key alongside `resource` for a Windows application manifest. The compiler resolves relative paths from the project directory, checks that the file exists and embeds it as an `RT_MANIFEST` resource in the executable. The icon is optional.
+
+```yaml
+manifest: assets/app.manifest
+resource:
+  icon: assets/app.ico
+```
+
+## Native projects with project.xml
+
+To build a Nano program from PHP, C and C++ sources, pass `project.xml` directly to the compiler. The PHP process running the compiler requires `ext-dom`. PHP sources follow the Nano runtime restrictions.
+
+For example, place an entry point in `main.php` and helper functions in `helper.c` alongside this `project.xml`.
+
+```xml
+<project mode="native" name="demo">
+  <target>native</target>
+  <build-type>release</build-type>
+  <sources>
+    <source>main.php</source>
+    <source>helper.c</source>
+  </sources>
+  <output>demo</output>
+</project>
+```
+
+```shell
+php vendor/bin/tpc.php project.xml --build-dir build/demo --run
+```
+
+- The root must be `<project mode="native">`. Provide at least one existing `<source>` relative to the XML file. Accepted extensions are `.php`, `.c`, `.cc`, `.cpp` and `.cxx`. Omit the `helper.c` line for a PHP-only project.
+- Set `target` to `native` (default) or `wasip2` and `build-type` to `release` (default) or `debug`. The `compiler` and `c-compiler` elements select the C++ and C compilers respectively.
+- The default `build-dir` is `build/native-<target>`. Relative `output` paths start in the build directory. The example produces `build/demo/demo`.
+- Put the XML path first. This entry point accepts one project file and supports `--build-dir`, `--proxy` and `--run` (`-r`). Running a `wasip2` artifact requires Wasmtime. Other options for YAML builds are rejected.
 
 ## Viewing the Authoritative Help
 

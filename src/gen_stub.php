@@ -33,6 +33,8 @@ use RuntimeException;
 use TypePhp;
 use TypePhp\Exception\Skip;
 use TypePhp\Generator\StringLiteralGenerator;
+use TypePhp\Syntax\GenericLowering;
+use TypePhp\Transform\CompileTimeAttribute;
 use TypePhp\Translator;
 use PhpParser\Comment\Doc as DocComment;
 use PhpParser\ConstExprEvaluator;
@@ -2705,7 +2707,6 @@ class EvaluatedValue
 
                 // $expr is a ConstFetch with a name of a C macro here
                 if (!($expr instanceof Expr\ConstFetch) and !($expr instanceof Expr\ClassConstFetch)) {
-                    _error:
                     throw new Exception("Expression at line " . $expr->getStartLine() . " must be a global, non-magic constant, " . $expr->getType() . " given");
                 }
 
@@ -2725,7 +2726,10 @@ class EvaluatedValue
                         return $allConstInfos[$fqcnName]->getValue($allConstInfos)->value;
                     }
                     return normalizeConstExprValue(
-                        getTranslator()->getClassConstValue($expr, $class, $constName, ClassInfo::$currentClass)
+                        // The class name is already fully qualified; pass it as
+                        // absolute so a stale translator namespace cannot be
+                        // prefixed again while a multi-namespace stub is parsed.
+                        getTranslator()->getClassConstValue($expr, '\\' . ltrim($class, '\\'), $constName, ClassInfo::$currentClass)
                     );
                 } else {
                     $constName = $expr->name->__toString();
@@ -4301,13 +4305,11 @@ class ClassInfo {
             $backingType = $this->enumBackingType
                 ? $this->enumBackingType->toTypeCode() : "IS_UNDEF";
             $code .= "\tzend_class_entry *class_entry = zend_register_internal_enum(\"$name\", $backingType, $classMethods);\n";
-            // PHP 8.5 installs the enum handlers in
-            // zend_register_internal_enum(). PHP 8.4 does not, which would
-            // otherwise make an internal enum cloneable and give it ordinary
-            // object comparison semantics.
-            $code .= "#if PHP_VERSION_ID < 80500\n";
-            $code .= "\tclass_entry->default_object_handlers = &zend_enum_object_handlers;\n";
-            $code .= "#endif\n";
+            // PHP 8.4 and some early 8.5 builds leave the ordinary object
+            // handlers in place, allowing enum cases to be cloned and ordered.
+            $code .= "\tif (!class_entry->default_object_handlers || class_entry->default_object_handlers == zend_get_std_object_handlers()) {\n";
+            $code .= "\t\tclass_entry->default_object_handlers = &zend_enum_object_handlers;\n";
+            $code .= "\t}\n";
             if (!$flags->isEmpty()) {
                 // zend_register_internal_enum() has already installed
                 // ZEND_ACC_ENUM. Add TypePHP's implicit FINAL flag without
@@ -5075,7 +5077,7 @@ class FileInfo {
 
     public static function parseStubFile(string $code, string $phpVersion = '8.5', string $sourceFile = ''): FileInfo {
         $nodeTraverser = new PhpParser\NodeTraverser;
-        $nodeTraverser->addVisitor(new PhpParser\NodeVisitor\NameResolver(
+        $nodeTraverser->addVisitor(new TypePhp\Syntax\NameResolver(
             null,
             ['preserveOriginalNames' => true]
         ));
@@ -5183,8 +5185,7 @@ class FileInfo {
                 $className = $stmt->namespacedName;
                 // #[Native] classes are C++-only types. They intentionally have
                 // no zend_class_entry, arginfo method table or Zend wrappers.
-                if ($stmt instanceof Class_
-                    && getTranslator()->isNativeClassForStub($className->toString())
+                if (getTranslator()->isNativeClassForStub($className->toString())
                 ) {
                     continue;
                 }
@@ -5226,13 +5227,23 @@ class FileInfo {
                         if (!($classStmt->flags & Class_::VISIBILITY_MODIFIER_MASK)) {
                             $classStmt->flags |= Modifiers::PUBLIC;
                         }
+                        $storage = $classStmt->type;
+                        $contract = CompileTimeAttribute::find($classStmt, GenericLowering::CONTAINER_ATTRIBUTE);
+                        if (in_array($contract->args[0]->value->value ?? null, ['list', 'dict'], true)) {
+                            // Use Zend's immutable empty array and normal copy-on-write.
+                            $storage = new Node\Identifier('array');
+                        } elseif (CompileTimeAttribute::has($classStmt, GenericLowering::SIGNATURE_ATTRIBUTE)) {
+                            // The empty state is an ordinary null zval. Only the
+                            // backing Closure slot needs Zend nullability.
+                            $storage = new Node\NullableType($storage);
+                        }
                         foreach ($classStmt->props as $property) {
                             $propertyInfos[] = parseProperty(
                                 $className,
                                 $classFlags,
                                 $classStmt->flags,
                                 $property,
-                                $classStmt->type,
+                                $storage,
                                 $classStmt->getComments(),
                                 $prettyPrinter,
                                 $this->getMinimumPhpVersionIdCompatibility(),
@@ -5691,9 +5702,13 @@ function parseFunctionLike(
             }
 
             if ($param->default instanceof Expr\ClassConstFetch && $param->default->class->toLowerString() === "self") {
+                // The resolver rewrites `self` to the fully-qualified class name.
+                // Keep it absolute: a stale translator namespace from an earlier
+                // source file would otherwise be prefixed a second time when the
+                // stub declares classes from several namespaces (library stubs).
                 $defaultValue = getTranslator()->getClassConstValue(
                     $func,
-                    $name->className->name,
+                    '\\' . ltrim($name->className->name, '\\'),
                     $param->default->name->name,
                     ClassInfo::$currentClass,
                 );
@@ -6329,7 +6344,7 @@ function generateGlobalConstantAttributeInitialization(
     $code = generateCodeWithConditions(
         $constInfos,
         "",
-        static function (ConstInfo $constInfo) use ($allConstInfos, $isConditional, $declaredStringState) {
+        static function (ConstInfo $constInfo) use ($allConstInfos, $declaredStringState) {
             $code = "";
 
             if ($constInfo->attributes === []) {

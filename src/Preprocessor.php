@@ -8,6 +8,8 @@
 
 namespace TypePhp;
 
+use TypePhp\Analysis\IntegerReferenceUpdate;
+use TypePhp\Analysis\NativeObjectStackPromotionAnalyzer;
 use TypePhp\Entity\ArgInfo;
 use TypePhp\Entity\ArrayInitPlan;
 use TypePhp\Entity\ClassDef;
@@ -19,12 +21,16 @@ use TypePhp\Entity\MethodDef;
 use TypePhp\Entity\PropertyDef;
 use TypePhp\Diagnostics\CompileTimeAttributeDiagnostic;
 use TypePhp\Exception\SyntaxError;
+use TypePhp\Exception\CompileTimeAttributeError;
+use TypePhp\NativeClass\NativeStubDeclaration;
+use TypePhp\NativeClass\NativeStubInitializer;
 use TypePhp\Transform\PropertyHookLowering;
 use TypePhp\Transform\CompileTimeAttribute;
 use TypePhp\Transform\NativeClassAttributeLowering;
 use TypePhp\Transform\NativePropertyTypeLowering;
 use TypePhp\Transform\NanoSyntaxValidationVisitor;
 use TypePhp\Transform\PrinterLowering;
+use TypePhp\Transform\ThreadValidationVisitor;
 use TypePhp\Transform\ArrayableLowering;
 use TypePhp\Transform\ClassFieldSelection;
 use TypePhp\Transform\FunctionAttributeLowering;
@@ -37,13 +43,14 @@ use TypePhp\NativeClass\NativeGlobalTypeResolver;
 use PhpParser\Modifiers;
 use PhpParser\ConstExprEvaluator;
 use PhpParser\Node;
+use PhpParser\Node\Expr;
 use PhpParser\Node\IntersectionType;
 use PhpParser\Node\NullableType;
 use PhpParser\Node\UnionType;
 use PhpParser\NodeAbstract;
 use PhpParser\NodeFinder;
 use PhpParser\NodeTraverser;
-use PhpParser\NodeVisitor\NameResolver;
+use TypePhp\Syntax\NameResolver;
 use TypePhp\Transform\KeywordMethodNameNormalizer;
 
 abstract class Preprocessor extends CompilerBase
@@ -142,8 +149,8 @@ abstract class Preprocessor extends CompilerBase
      * PHP permits forward class references across both declaration and file
      * order. Native fields need the same property while choosing a concrete
      * C++ pointer type, so waiting for prepareClass() would be order-dependent.
-     * Only files which mention both an attribute and "Native" are parsed in
-     * this lightweight pass; ordinary projects pay no second parse cost.
+     * Only inspect files mentioning a native class marker, including imports
+     * of CxxInclude and CxxExtends under aliases.
      *
      * @param list<string> $files
      */
@@ -156,7 +163,8 @@ abstract class Preprocessor extends CompilerBase
             $source = file_get_contents($file);
             if (!is_string($source)
                 || !str_contains($source, '#[')
-                || stripos($source, 'native') === false
+                || (stripos($source, 'native') === false && stripos($source, 'CxxInclude') === false
+                    && stripos($source, 'CxxExtends') === false)
             ) {
                 continue;
             }
@@ -184,10 +192,10 @@ abstract class Preprocessor extends CompilerBase
     private function discoverNativeClassDeclarationsInAst(array $ast): void
     {
         $finder = new NodeFinder();
-        foreach ($finder->findInstanceOf($ast, Node\Stmt\Class_::class) as $class) {
-            if ($class->name === null
-                || (!NativeClassAttributeLowering::isNative($class)
-                    && CompileTimeAttribute::find($class, 'Native') === null)
+        foreach ($finder->findInstanceOf($ast, Node\Stmt\ClassLike::class) as $class) {
+            if ((!$class instanceof Node\Stmt\Class_ && !$class instanceof Node\Stmt\Enum_)
+                || $class->name === null
+                || !NativeClassAttributeLowering::declaresNativeClass($class)
             ) {
                 continue;
             }
@@ -196,6 +204,9 @@ abstract class Preprocessor extends CompilerBase
                 : $class->name->toString();
             $name = ltrim($name, '\\');
             $this->nativeClassDeclarations[strtolower($name)] = $name;
+            if ($class instanceof Node\Stmt\Enum_) {
+                $this->nativeEnumDeclarations[strtolower($name)] = $name;
+            }
         }
     }
 
@@ -314,12 +325,15 @@ abstract class Preprocessor extends CompilerBase
 
     protected function genArgumentDeclaration(ArgInfo $argInfo): string
     {
+        if (($callback = $this->nativeCallbackType($argInfo->callbackSignature)) !== null) {
+            return $callback . ' ' . $argInfo->name;
+        }
         if ($argInfo->stdContainer !== null && $this->isStdContainerType($argInfo->type)) {
             return $argInfo->stdContainer['decl'] . ' &' . $argInfo->name;
         }
         $nativeObjectType = $this->getNativeObjectArgumentType($argInfo);
         if ($nativeObjectType !== null) {
-            return $nativeObjectType . $argInfo->name;
+            return $nativeObjectType . ($this->isNativeEnum($argInfo->declaredClass ?: $argInfo->class) ? ' ' : '') . $argInfo->name;
         }
         $type = $argInfo->type;
         if ($type === Type::STREAM || $type === Type::BOX) {
@@ -496,6 +510,10 @@ abstract class Preprocessor extends CompilerBase
 
             $traverser = new NodeTraverser();
             $traverser->addVisitor(new NameResolver(null, ['replaceNodes' => false]));
+            $threads = new ThreadValidationVisitor(
+                fn (Node $node, string $message) => $this->fatalError($node, $message),
+            );
+            $traverser->addVisitor($threads);
             $traverser->addVisitor(new KeywordMethodNameNormalizer());
             if ($this->isNanoPolicyMode()) {
                 $traverser->addVisitor(new NanoSyntaxValidationVisitor(
@@ -518,6 +536,13 @@ abstract class Preprocessor extends CompilerBase
                 $stmts = $this->requireStatementList($traverser->traverse($ast));
             } catch (\PhpParser\Error $error) {
                 $this->fatalPhpParserError($error);
+            }
+            if ($threads->firstUse !== null) {
+                if (!$this->isBuildModeBin() || !$this->hasSapi('embed') || $this->isSapiBuild()
+                    || $this->isNanoPolicyMode() || $this->isWasiTarget()) {
+                    $this->fatalError($threads->firstUse, 'Threads require bin mode with the Zend embed SAPI');
+                }
+                $this->usesThreads = true;
             }
             // Keep the resolved declaration AST until convert. Defaults and
             // constants are validated here, but their C++ expressions are not
@@ -757,6 +782,22 @@ abstract class Preprocessor extends CompilerBase
         $this->resetClass();
         $this->class = $this->parseIdentifier($class->name);
         $this->classDef = $this->getClass($this->getFullClassName());
+        // Stub classes do not pass through the normal class conversion checks.
+        // Resolve parents here, after all source files have been prepared.
+        if ($class instanceof Node\Stmt\Class_ && $this->classDef->extends !== '') {
+            $parent = $this->getClassDef($this->classDef->extends);
+            if ($parent?->nativeStub?->isCxxNative()) {
+                $this->fatalError($class, "Class {$this->class} cannot extend final class {$this->classDef->extends}");
+            }
+            if ($this->classDef->nativeStub !== null) {
+                if (!$parent?->nativeObject) {
+                    $this->fatalError($class, 'A Native stub can only extend another Native class');
+                }
+                if ($parent->flags & Modifiers::FINAL) {
+                    $this->fatalError($class, "Class {$this->class} cannot extend final class {$this->classDef->extends}");
+                }
+            }
+        }
         foreach ($class->stmts as $statement) {
             if ($statement instanceof Node\Stmt\ClassConst) {
                 foreach ($statement->consts as $constant) {
@@ -952,9 +993,37 @@ abstract class Preprocessor extends CompilerBase
     protected function finalizePreparedProperty(PropertyDef $property, Node\Expr $expression): void
     {
         $this->resetFunction();
+        if ($this->classDef?->nativeStub !== null && !$property->isStatic()) {
+            $this->nativeGlobalTypeResolver ??= new NativeGlobalTypeResolver($this->symbols->classes(), $this->constants);
+            $resolver = $this->nativeGlobalTypeResolver;
+            $scope = $this->getFullClassName();
+            $canAccess = function (string $owner, int $flags, string $scope): bool {
+                $this->recordSymbolUse($this->file, $this->getClassDependencySymbol($owner));
+                return $this->checkAccessibleByClassName($owner, $flags, $scope);
+            };
+            $initializer = new NativeStubInitializer(
+                static fn (Node\Expr $expr): mixed => $resolver->stubConstant($expr, $scope, $canAccess),
+            );
+            try {
+                $property->default = $initializer->render(
+                    $expression, $property->cxxType ?? $this->getNativeObjectPropertyType($property),
+                );
+            } catch (\Throwable $error) {
+                $this->fatalError($expression, 'Invalid Native stub default: ' . $error->getMessage());
+            }
+            return;
+        }
         $property->arrayInitPlan = null;
         $property->defaultInit = '';
         $property->defaultClean = '';
+        if ($this->isNativeEnum($property->class) && $this->isNull($expression)) {
+            $property->default = $this->nativeNull($property->class);
+            return;
+        }
+        if ($this->nativeEnumDeclarations && $this->isNativeEnum($enum = $this->detectClassOfExpr($expression))
+            && strcasecmp($enum, $property->class) !== 0) {
+            $this->fatalError($expression, 'Native enum defaults require a matching Native enum property');
+        }
         if ($expression instanceof Node\Expr\Array_) {
             $property->arrayInitPlan = $this->buildLiteralArrayInitPlan($expression);
             $property->default = $property->arrayInitPlan->expr;
@@ -968,7 +1037,21 @@ abstract class Preprocessor extends CompilerBase
 
     protected function finalizePreparedConstant(ConstantDef $constant, Node\Expr $expression): void
     {
+        $this->beginSymbolUseCapture();
+        try {
+            $this->finalizePreparedConstantExpression($constant, $expression);
+        } finally {
+            $constant->dependencySymbols = $this->endSymbolUseCapture();
+        }
+    }
+
+    private function finalizePreparedConstantExpression(ConstantDef $constant, Node\Expr $expression): void
+    {
         $this->resetFunction();
+        if ($this->nativeEnumDeclarations && $this->isNativeEnum($enum = $this->detectClassOfExpr($expression))
+            && (!$this->classDef?->nativeEnum || strcasecmp($enum, $this->getFullClassName()) !== 0)) {
+            $this->fatalError($expression, 'Native enum cases cannot be exported as Zend constants');
+        }
         $constant->arrayExpr = '';
         $constant->value = $this->parseIdentifier($expression);
         $constant->loweredType = $this->getLoweredExpressionType($expression)
@@ -1439,11 +1522,6 @@ abstract class Preprocessor extends CompilerBase
             }
             $phpName = $param->var->name;
             $name = $this->escapeVarName($phpName);
-            // Local stubs define C++ native functions and require explicit ABI types.
-            // Generated external stubs may preserve an untyped PHP declaration as php::Var.
-            if ($this->stubFile && $this->stubImportLibrary === '' && !$param->type) {
-                throw new \RuntimeException('No type for ' . $phpName);
-            }
             // Constructor property promotion syntax
             if ($param->isPromoted()) {
                 if (!$this->classDef or !$this->methodDef or $this->methodDef->name !== '__construct') {
@@ -1500,6 +1578,13 @@ abstract class Preprocessor extends CompilerBase
                 }
                 $argInfo->undeclared = false;
             }
+            // Generic syntax lowers to an attribute. A Native container already
+            // has an explicit C++ reference ABI even though the PHP type is absent.
+            if ($this->stubFile && $this->stubImportLibrary === '' && !$param->type
+                && !$this->isStdContainerType($type)
+            ) {
+                throw new \RuntimeException('No type for ' . $phpName);
+            }
             $argInfo->name = $name;
             $argInfo->phpName = $phpName;
             $argInfo->type = $type;
@@ -1507,7 +1592,7 @@ abstract class Preprocessor extends CompilerBase
             $argInfo->variadic = $param->variadic;
             $argInfo->property = $param->isPromoted();
             $argInfo->callbackSignature = $this->parseCallbackSignature($param);
-            $argInfo->immutable = CompileTimeAttribute::consume($param, 'Immutable') || $argInfo->callbackSignature !== null;
+            $argInfo->immutable = CompileTimeAttribute::consume($param, 'Immutable');
             if ($argInfo->callbackSignature !== null && $functionDef->generator) {
                 $this->fatalError($param, 'std::func parameters are not supported on generators');
             }
@@ -1553,6 +1638,20 @@ abstract class Preprocessor extends CompilerBase
     {
         if ($param->default === null) {
             return;
+        }
+        $this->beginSymbolUseCapture();
+        try {
+            $this->lowerArgumentDefaultExpression($param, $argInfo);
+        } finally {
+            $argInfo->defaultDependencySymbols = $this->endSymbolUseCapture();
+        }
+    }
+
+    private function lowerArgumentDefaultExpression(Node\Param $param, ArgInfo $argInfo): void
+    {
+        if ($this->nativeEnumDeclarations && $this->isNativeEnum($enum = $this->detectClassOfExpr($param->default))
+            && strcasecmp($enum, $argInfo->declaredClass ?: $argInfo->class) !== 0) {
+            $this->fatalError($param, 'Native enum defaults require a matching Native enum parameter');
         }
         $arrayInitPlan = $param->default instanceof Node\Expr\Array_
             ? $this->withoutLocalClassEntryHoisting(
@@ -1686,6 +1785,10 @@ abstract class Preprocessor extends CompilerBase
         }
 
         $functionDef = new FunctionDef($fnName, $returnType, $this->namespace);
+        $functionDef->nativeOnly = $v instanceof Node\Stmt\Function_ && NativeClassAttributeLowering::isNative($v);
+        if ($functionDef->nativeOnly && !$this->namespace && strcasecmp($fnName, self::ENTRY_FUNCTION) === 0) {
+            $this->fatalCompileTimeAttribute($v, 'Native', 'main() cannot be #[Native] because it initializes the Zend call stack');
+        }
         $functionDef->mustUse = (bool) $v->getAttribute(FunctionAttributeLowering::MUST_USE_ATTRIBUTE, false);
         $functionDef->immutable = (bool) $v->getAttribute(FunctionAttributeLowering::IMMUTABLE_ATTRIBUTE, false);
         $functionDef->overrideRequired = (bool) $v->getAttribute(FunctionAttributeLowering::OVERRIDE_ATTRIBUTE, false);
@@ -1716,6 +1819,9 @@ abstract class Preprocessor extends CompilerBase
         $functionDef->returnTypeUndeclared = $v->returnType === null;
         $functionDef->returnsByRef = $v->byRef;
         if ($this->containsYield($v)) {
+            if ($functionDef->nativeOnly) {
+                $this->fatalError($v, 'Native functions cannot be generators because yield requires a Zend closure');
+            }
             $this->prepareGeneratorFunction($v, $functionDef);
         }
 
@@ -1732,6 +1838,7 @@ abstract class Preprocessor extends CompilerBase
         }
 
         $this->prepareContainerReturn($v, $functionDef);
+        $this->prepareCallbackReturn($v, $functionDef);
         $multiReturn = !$this->method && !$functionDef->containerReturn ? $this->getOptimizableMultiReturn($v, $functionDef) : null;
         if ($multiReturn !== null) {
             $functionDef->multiReturnCount = count($multiReturn->items);
@@ -1741,6 +1848,34 @@ abstract class Preprocessor extends CompilerBase
         }
 
         $this->parseParams($v->params, $functionDef);
+        if ($v instanceof Node\Stmt\Function_ && !$this->bigintTypes && !$this->decimalTypes
+            && !$functionDef->stub && $functionDef->returnType === Type::VOID
+            && count($v->params) === 1 && $v->params[0]->byRef && !$v->params[0]->type
+            && !$v->params[0]->variadic) {
+            $functionDef->integerReferenceUpdate = IntegerReferenceUpdate::detect($v->stmts, $v->params[0]);
+        }
+        if ($v instanceof Node\Stmt\Function_ && !$functionDef->stub && !$functionDef->generator && !$v->byRef) {
+            $functionDef->throwFactory = $this->canSplitThrowFactory($v, $functionDef);
+            $functionDef->integerLeafCallback = $this->canCallPackedLeaf($v, $functionDef);
+            if ($functionDef->integerLeafCallback && $functionDef->returnType === Type::VAR) {
+                $body = $v->stmts[0]->expr;
+                if ($body instanceof Node\Expr\BinaryOp && $body->left instanceof Node\Expr\Variable
+                    && $body->right instanceof Node\Expr\Variable) {
+                    $positions = $this->getFunctionArgNameIndex($functionDef);
+                    $functionDef->integerBinaryLeaf = [
+                        $body->getOperatorSigil(), $positions[$body->left->name], $positions[$body->right->name],
+                    ];
+                }
+            }
+            foreach ($functionDef->argInfoList as $argument) {
+                if (!$argument->byRef && !$argument->variadic && $argument->declaredClass !== '' && $argument->phpName !== '') {
+                    $argument->borrowedNativeFields = NativeObjectStackPromotionAnalyzer::borrowedFields(
+                        $v->stmts,
+                        $argument->phpName,
+                    );
+                }
+            }
+        }
         $this->assertNativeObjectFunctionSignature($v, $functionDef);
         if ($functionDef->generator
             && ($this->classDef?->nativeObject || $this->functionUsesNativeObject($functionDef))
@@ -1901,6 +2036,9 @@ abstract class Preprocessor extends CompilerBase
         } else {
             $flags = Modifiers::PUBLIC;
         }
+        if ($fullClassNameLower === 'buffer') {
+            $this->fatalError($class, 'buffer is a built-in class');
+        }
         $classDependencySymbol = $this->getClassDependencySymbol($fullClassNameLower);
         if ($this->getSymbolDeclarationFile($classDependencySymbol) !== null) {
             $this->fatalError($class, "Duplicate class `{$fullClassName}`");
@@ -1925,18 +2063,41 @@ abstract class Preprocessor extends CompilerBase
             }
         }
 
-        $this->classDef = new ClassDef($this->class, $flags, $this->namespace);
+        $stub = null;
+        if ($class instanceof Node\Stmt\Class_) {
+            try {
+                $stub = NativeStubDeclaration::analyze($class, $this->stubFile);
+                $stub?->resolveHeaders($class, $this->file);
+            } catch (CompileTimeAttributeError $error) {
+                $this->fatalCompileTimeAttribute(
+                    $error->target, $error->attribute ?? 'Native', $error->getMessage(), $error->attributeSource,
+                );
+            }
+            foreach (['CxxExtends', 'CxxInclude'] as $attribute) {
+                if ($stub === null && ($source = CompileTimeAttribute::find($class, $attribute))) {
+                    $this->fatalCompileTimeAttribute($class, $attribute, "$attribute requires a class in .stub.php", $source);
+                }
+            }
+        }
+        $this->classDef = new ClassDef($this->class, $stub?->flags ?? $flags, $this->namespace);
+        $this->classDef->nativeStub = $stub;
         $this->classDef->sourceFile = $this->file;
-        $this->classDef->nativeObject = NativeClassAttributeLowering::isNative($class);
+        $native = NativeClassAttributeLowering::isNative($class);
+        $this->classDef->nativeObject = $native && $class instanceof Node\Stmt\Class_;
+        $this->classDef->nativeEnum = $native && $class instanceof Node\Stmt\Enum_;
+        if ($this->classDef->nativeEnum) {
+            $this->nativeEnumDeclarations[$fullClassNameLower] = $fullClassName;
+            $this->nativeClassDeclarations[$fullClassNameLower] = $fullClassName;
+        }
         $this->classDef->exported = !$this->hasNoExportAttribute($class);
-        if ($this->classDef->nativeObject && $this->stubFile) {
+        if ($native && $this->stubFile && $stub === null) {
             $this->fatalCompileTimeAttribute(
                 $class,
                 'Native',
-                '#[Native] cannot be used in .stub.php; Native class layout must be owned by the TypePHP compiler',
+                'Native enums cannot be declared in .stub.php',
             );
         }
-        if ($this->classDef->nativeObject
+        if ($native
             && $this->classDef->exported
             && $this->isBuildModeLib()
             && !$this->isWasiTarget()
@@ -2043,6 +2204,9 @@ abstract class Preprocessor extends CompilerBase
         foreach ($class->stmts as $v) {
             if ($v instanceof Node\Stmt\ClassConst || $v instanceof Node\Stmt\Nop) {
                 continue;
+            }
+            if ($stub !== null && $v instanceof Node\Stmt\ClassMethod && $v->stmts) {
+                $this->fatalError($v, 'Native stub methods must have empty bodies');
             }
             if ($v instanceof Node\Stmt\Property) {
                 if ($this->classDef->enum) {
@@ -2852,19 +3016,40 @@ abstract class Preprocessor extends CompilerBase
 
     protected function parseClassPropertyDef(Node\Stmt\Property $v): void
     {
+        if (($attribute = CompileTimeAttribute::find($v, 'CxxType')) !== null) {
+            $stub = $this->classDef->nativeStub;
+            if ($stub === null) {
+                $this->fatalCompileTimeAttribute($v, 'CxxType', 'CxxType requires a #[Native] class in .stub.php', $attribute);
+            }
+            foreach ($v->props as $prop) {
+                $name = $prop->name->toString();
+                if ($this->escapeVarName($name) !== $name || !preg_match('/\A[a-zA-Z_]\w*\z/', $name)
+                    || str_contains($name, '__') || preg_match('/^_[A-Z]/', $name)
+                    || $name === $this->getNativeObjectCppName($this->classDef)
+                ) {
+                    $this->fatalError($prop, "Invalid or reserved C++ field name $name");
+                }
+                $field = $this->addClassProperty($name, $v->flags, null, null, false, $v);
+                $field->cxxType = $stub->fields[$name];
+                $field->defaultExpr = $prop->default;
+            }
+            return;
+        }
         $this->validateClassPropertyHookPlacement($v);
         [$stdContainer, $typedArray] = $this->parseContainerDeclaration($v);
+        $callback = $this->parseCallbackProperty($v);
         $nativeStatic = $this->classDef->nativeObject && $v->isStatic();
-        if (!$nativeStatic && $this->isNativeObjectClass($stdContainer['class'] ?? '')) {
-            $this->fatalError($v, 'Std container properties cannot hold Native objects unless static on a Native class');
+        $nativeContainer = $this->classDef->nativeObject && $stdContainer !== null;
+        if (!$nativeContainer && $this->isNativeObjectClass($stdContainer['class'] ?? '')) {
+            $this->fatalError($v, 'Zend class properties cannot hold Native objects in Std containers');
         }
-        if ($nativeStatic && $stdContainer !== null) {
-            if ($v->type !== null) {
-                $this->fatalError($v, 'Std containers holding Native objects cannot be declared as box');
+        if ($nativeContainer) {
+            if ($v->hooks !== []) {
+                $this->fatalError($v, 'Native container properties cannot declare hooks');
             }
             foreach ($v->props as $prop) {
                 if ($prop->default !== null) {
-                    $this->fatalError($prop, 'Native static containers are initialized automatically and cannot declare defaults');
+                    $this->fatalError($prop, 'Native class containers are initialized automatically and cannot declare defaults');
                 }
             }
         }
@@ -2882,24 +3067,27 @@ abstract class Preprocessor extends CompilerBase
                 $this->fatalError($v, 'Native class readonly properties are not supported');
             }
         }
-        $this->withFunctionContext($this->classDef->propertyContext, function () use ($v, $typedArray, $stdContainer, $nativeStatic): void {
-            $nullable = $v->type instanceof NullableType;
+        $this->withFunctionContext($this->classDef->propertyContext, function () use ($v, $typedArray, $stdContainer, $nativeStatic, $nativeContainer, $callback): void {
+            $nullable = $v->type instanceof NullableType || $callback !== null;
 
             foreach ($v->props as $prop) {
                 $propName = $this->parseIdentifier($prop->name);
                 $propertyType = $v->type ?? ($typedArray !== null ? new Node\Identifier('array') : null);
-                if ($propertyType === null && $stdContainer !== null && !$nativeStatic) {
+                if ($propertyType === null && $stdContainer !== null && !$nativeContainer) {
                     $propertyType = new Node\Name('box');
                 }
+                if ($typedArray !== null && $prop->default instanceof Node\Expr\Array_) {
+                    $this->checkStdFlatInitializer($prop->default, 'std::' . $typedArray['kind'],
+                        $typedArray['kind'] === 'list' ? 'integer' : 'map', $typedArray);
+                }
                 $propDef = $this->addClassProperty($propName, $v->flags, $propertyType, $prop->default, $nullable, $v);
+                $propDef->callbackSignature = $callback;
                 $propDef->typedArray = $typedArray;
                 $propDef->stdContainer = $stdContainer;
-                if ($nativeStatic) {
-                    if ($stdContainer !== null) {
-                        $propDef->type = Type::stdContainerType($stdContainer['kind']);
-                        $propDef->nullable = false;
-                    }
-                } elseif ($this->classDef->nativeObject && $this->isNativeObjectForbiddenPropertyType($propDef)) {
+                if ($nativeContainer) {
+                    $propDef->type = Type::stdContainerType($stdContainer['kind']);
+                    $propDef->nullable = false;
+                } elseif (!$nativeStatic && $this->classDef->nativeObject && $this->isNativeObjectForbiddenPropertyType($propDef)) {
                     $message = $propDef->type === Type::BOX
                         ? 'Native class properties cannot use Box types'
                         : 'Native class properties cannot use Std Container types';
@@ -3025,7 +3213,7 @@ abstract class Preprocessor extends CompilerBase
         $name = $this->getMethodName($v);
         $this->method = $name;
         $this->assertKeywordMethodMayBeDeclared($v, $name, $this->classDef->nativeObject);
-        $this->assertNativeMagicMethodSupported($v, $name);
+        $this->assertNativeMethodSupported($v, $name);
         $this->assertEnumMayIncludeMethod($v, $name);
         $flags = $this->parseModifiers($v->flags);
         $keywordName = KeywordMethodNameNormalizer::canonicalName($name);
@@ -3042,9 +3230,6 @@ abstract class Preprocessor extends CompilerBase
         if ($class instanceof Node\Stmt\Enum_ && $abstract) {
             $enumName = $this->classDef->getNamespacedName(false);
             $this->fatalError($v, "Enum method {$enumName}::{$name}() must not be abstract");
-        }
-        if ($this->classDef->nativeObject && ($flags & Modifiers::STATIC)) {
-            $this->fatalError($v, 'Native class static methods are not supported');
         }
         if (!$abstract) {
             $this->methodDef = new MethodDef($flags, $name);
@@ -3346,6 +3531,9 @@ abstract class Preprocessor extends CompilerBase
         $this->interfaceDef->sourceFile = $this->file;
         $interfaceName = $this->interfaceDef->getNamespacedName(false);
         $interfaceNameLower = strtolower($interfaceName);
+        if ($interfaceNameLower === 'buffer') {
+            $this->fatalError($v, 'buffer is a built-in class');
+        }
 
         $extendedInterfaces = [];
         foreach ($v->extends as $parent) {

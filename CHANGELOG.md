@@ -1,5 +1,82 @@
 # TypePHP change log
 
+## 0.12.0 (unreleased)
+
+- All six [Std containers](docs/en/STD_CONTAINERS.md) support `count()`, `isEmpty()`, `keyExists()`, `contains()`, `getOrDefault()` and `copy()`. Vector adds `push()`, `pop()`, `resize()` and `capacity()`. Vector and fixed Array share `first()`, `last()` and `fill()`. Vector, Map and OrderedMap support `insert()` and `remove()`. Map and OrderedMap return typed vectors from `keys()` and `values()`.
+- Use `std::thread()` to run a closure on a worker thread in an Embed binary. The target needs PHP ZTS and Swoole 6.3.x (at least 6.3.2) built with thread support.
+- Opt into file-level tree shaking with `--tree-shaking` for regular `bin` + `embed` builds. Review the retained files with `--dry` before linking.
+- Apply `#[Native]` to named functions and call static methods on native classes. C++ implementations can use generated stub headers, external bases and opaque fields. Native object container arguments share storage. Returning a container gives the caller independent storage while retaining object identity.
+- Native object signatures enforce nullability across PHP and C++ calls. Use `?Item` to permit null. Native fields support `uint64`, and C++ Std containers accept fixed-width integer keys and numeric elements. Compound arithmetic on fixed-width integers uses signed `int` before conversion back to storage.
+- Library calls respect overrides in separately compiled TypePHP consumers. Rebuild and distribute the library with its matching stub.
+- The release workflow now packages the four [tpi installer](docs/en/TPI_INSTALLER.md) binaries and includes them in `SHA256SUMS`.
+
+## 0.12.0（中文，尚未发布）
+
+- 六种 [Std 容器](docs/zh-cn/STD_CONTAINERS.md)均支持 `count()`、`isEmpty()`、`keyExists()`、`contains()`、`getOrDefault()` 和 `copy()`。Vector 新增 `push()`、`pop()`、`resize()` 和 `capacity()`，与定长 Array 共用 `first()`、`last()` 和 `fill()`。Vector、Map 和 OrderedMap 支持 `insert()` 和 `remove()`。Map 和 OrderedMap 的 `keys()`、`values()` 返回强类型 Vector。
+- Embed 可执行程序可通过 `std::thread()` 在工作线程中运行闭包。目标环境需要 PHP ZTS 和开启线程支持的 Swoole 6.3.x，最低版本为 6.3.2。
+- 普通 `bin` + `embed` 构建可用 `--tree-shaking` 开启[文件级可达性裁剪](docs/zh-cn/FILE_LEVEL_TREE_SHAKING.md)。链接前可加 `--dry` 检查保留的文件。
+- 具名函数可以使用 `#[Native]`，原生类支持静态方法。[C++ 原生类](docs/zh-cn/CXX_NATIVE_CLASS.md)支持生成的 stub 头文件、外部基类和不透明字段。原生对象容器传参时共享存储，返回时得到独立容器，元素仍保留对象身份。
+- PHP 与 C++ 调用边界检查原生对象的可空性。允许空值时请声明 `?Item`。原生类字段支持 `uint64`，C++ Std 容器支持定宽整数键和定宽数值元素。定宽整数的复合运算先按有符号 `int` 计算，再转回存储类型。
+- 库中调用可重写方法时会保留单独编译的 TypePHP 使用方提供的重写。升级后请重新构建并同时发布库和配套 stub。
+- 发布流程现在会打包四个平台的 [tpi 安装器](docs/zh-cn/TPI_INSTALLER.md)，并将其加入 `SHA256SUMS`。
+
+## 0.11.1
+
+### Installer, Windows packages and generators
+
+- The [v0.11.1 release](https://github.com/swoole/typephp/releases/tag/v0.11.1) provides `tpi` for Linux and macOS on x64 and ARM64. Asset lists vary by release. Check the digest of the matching installer.
+- Windows packaging adds the tested Swoole extension and its DLL dependencies when producing toolkits.
+- Eligible generators use a stackless state machine with Fiber fallback. Both implementations expose the same `FiberGenerator` interface.
+
+### Native enums
+
+Use `#[Native]` on pure or backed enums to pass cases by value in compiled code. Native enums and containers holding them cannot cross the Zend VM boundary. Pass `->name` or the backing `->value` to PHP. Ordinary enums retain their Zend behavior.
+
+### Immutable strings and mutable buffers
+
+- **Breaking change** — TypePHP strings are immutable values. Reading a byte with
+  `$s[$i]` still works. Writing a byte, binding it by reference or modifying
+  it through a compound assignment is forbidden. Known strings produce a compiler
+  error. A write through a dynamic value holding a string throws `Error`.
+  Reassignment and `.=` still replace the entire value.
+- Use `std::buffer(string $str = '')` to create an instance of the global Zend
+  class `buffer`. It supports byte indexing, `length()`, `capacity()`, `reserve()`,
+  `resize()`, `clear()`, `read()`, `write()`, `append()` and string conversion.
+  Buffer objects require the Zend runtime.
+- `write(int $offset, string $data, ?int $length = null)` overwrites bytes starting
+  at a non-negative offset. Omitting the length writes all the data. Invalid ranges
+  throw `ValueError`. Growth fills any gap with zero bytes.
+- Construction from a string, `toString()` and cloning share the underlying
+  storage until a write. Assigning a buffer to another variable shares the object.
+  Rebuild with the matching PHPX runtime.
+
+## 0.11.1（中文）
+
+### 安装器、Windows 工具包与生成器
+
+- [v0.11.1 发布页](https://github.com/swoole/typephp/releases/tag/v0.11.1) 提供 Linux 和 macOS 的 x64 与 ARM64 版 `tpi`。不同版本的附件可能不同，请核对相应安装器的摘要。
+- Windows 打包流程在生成工具包时加入经过测试的 Swoole 扩展及其依赖 DLL。
+- 满足条件的生成器使用无栈状态机，其余使用 Fiber。两种实现都提供相同的 `FiberGenerator` 接口。
+
+### 原生枚举
+
+纯枚举和关联枚举可以添加 `#[Native]`，在 AOT 代码中按值传递。
+原生枚举和保存它的容器都不能进入 ZendVM。调用 PHP 代码时，可以传递枚举的
+`->name` 或关联值 `->value`。普通枚举的行为保持不变。详见[原生枚举](docs/zh-cn/NATIVE_ENUM.md)。
+
+### 不可变字符串与可写缓冲区
+
+- **不兼容变更**。`string` 是不可变值类型。仍可用 `$s[$i]` 读取字节，禁止下标赋值、
+  复合写入和对字节取引用。已知字符串类型在编译时报错，动态值为字符串时写入会抛出
+  `Error`。变量仍可重新赋值，也可以用 `.=` 拼接并替换整个字符串。
+- 使用 `std::buffer(string $str = '')` 创建全局 Zend 类 `buffer` 的实例。支持按字节读写、
+  批量覆盖、追加、预分配、调整长度、清空和转换为字符串。需要 Zend 运行时。
+- `write(int $offset, string $data, ?int $length = null)` 从非负偏移开始覆盖。
+  省略长度时写入全部数据，指定长度时写入前若干字节。范围无效时抛出 `ValueError`，
+  扩展产生的空隙用零字节填充。
+- 从字符串创建、调用 `toString()` 和克隆均共享底层存储，写入时分离。普通赋值共享同一个
+  缓冲区对象。请使用配套的 PHPX 重新构建。详见[字符串与缓冲区](docs/zh-cn/BUFFER.md)。
+
 ## 0.11.0
 
 ### Breaking changes to container syntax
@@ -11,15 +88,40 @@ AOT sources only. Files executed by Zend PHP or compiled by OPcache still requir
   generic types. For example, `std::vector(Type::Int)` becomes `std::vector<int>()`, and
   `#[StdVector(Type::Int)] box $v` becomes `std::vector<int> $v`. Initializers also require
   type arguments. Use `std::array<int, [3, 4]>` for three rows of four integers.
+- Write `<` immediately after the built-in generic name. A space, line break or comment
+  before `<` leaves the expression to PHP's comparison grammar.
 - Named functions and methods can return matching generic containers and accept fixed callback
-  signatures such as `std::func<(string): int>`. Ordinary Std container parameters and results
+  signatures such as `std::func<(string): int>`. Mark reference parameters with `&`, as in
+  `std::func<(int &, string): void>`. Ordinary Std container parameters and results
   share a Box. Typed PHP arrays (`std::list` and `std::dict`) retain copy-on-write.
+- Local closures infer fixed signatures when the compiler can determine their types.
+  Pass anonymous functions or arrow functions to `std::func` parameters and return them
+  from named functions or methods. Wrap named callables explicitly in a closure.
+  Recover a dynamic Closure with `$value->toStdFunc<(int): string>()`. PHPX checks
+  the exact signature once at conversion. Rebuild PHPX and generated code together.
+- All six container conversion methods now require generic type arguments. Replace
+  `$box->toStdVector(Type::Int)` with `$box->toStdVector<int>()` and use
+  `$rows->toStdList<User>()` for a list of objects. Reserve `Type::*` for compile-time attributes.
 - Construct `std::array`, `std::vector`, `std::map` and `std::orderedMap` from checked PHP arrays
-  or copy a matching container or Box. Use `$box->toStdVector(Type::Int)` to share its vector
-  and `std::vector<int>($box)` to copy it. All six conversion methods remain available.
+  or copy a matching container or Box. Use `$box->toStdVector<int>()` to share its vector
+  and `std::vector<int>($box)` to copy it.
   Update the PHPX headers together with the compiler.
 - Native classes support AOT-only static properties with request cleanup. Containers of Native
   Objects can live in local variables or Native static properties and pass by typed reference.
+
+### Container operations and performance
+
+- All six container types support `clear()`. Vector, Map and OrderedMap remove every entry.
+  A fixed Array resets each element to its default value and keeps its dimensions.
+  Variables sharing these containers see the change. List and Dict become empty and retain
+  PHP array copy-on-write semantics.
+- Vector and Map support `reserve($capacity)`. Pass the expected total number of elements
+  for Vector or distinct keys for Map. The compiler also estimates Map capacity for common
+  loops, including conditional writes and repeated passes over the same input.
+- Map now uses Swiss Tables by default. Array imports validate keys and values and skip
+  redundant key lookups. Map iteration order is unspecified. To use `std::unordered_map`,
+  pass `-D PHPX_USE_SWISS_MAP=0` to `tpc`. Rebuild all code and extensions that share a
+  Map with matching PHPX headers and the same setting.
 
 ### Asynchronous programs
 
@@ -27,8 +129,24 @@ Embed SAPI binaries support `$result = async call();` and `await $result;`. Wait
 the Promise in that variable with the result. Use `std::chan()` for messages, `std::latch()`
 for keyed results and `std::socket()` for coroutine I/O. The compiler adds a runtime dependency on
 Swoole 6.3.0 or later and manages the event loop. An uncaught exception in a task terminates the process.
-`std::router()` serves HTTP with Swoole coroutine servers and bundled FastRoute. Handlers and
+Use `async { ... }` for a task with its own scope and by-value captures. Launch tasks as statements
+or assign them directly to simple variables. Calls snapshot operands in source order and reject
+reference arguments. Multiple coroutines may await one Promise. Tasks cannot wait on themselves.
+`Promise::wait()` returns the result without replacing the Promise. Promise and Latch waits
+accept a timeout in seconds and throw `Std\TimeoutException` without canceling work.
+`Promise::cancel()` interrupts cancellable I/O and raises `Std\CanceledException` inside the
+target task. The task must handle it or the process exits. Promise, Channel, Latch, Socket
+and Router reject cloning, serialization and unserialization.
+`std::router()` creates a router with bundled FastRoute. Register routes first, then call
+`$app->listen($address, $options)` to bind the HTTP server and run the event loop. Handlers and
 middleware share `Std\Http\Request` and `Std\Http\Response`. Use `raw()` for driver-specific features.
+Public async types and exceptions use the `Std\` namespace. On macOS, the single-process
+async runtime enables kqueue before starting the first coroutine.
+
+### Windows builds
+
+- Select `clang-cl` with `--compiler clang-cl` or `cpp-compiler: clang-cl`. This backend
+  uses the MSVC ABI and `link.exe` and supports incremental builds of C and C++ sources.
 
 ## 0.11.0（中文）
 
@@ -41,20 +159,45 @@ OPcache 编译的文件仍须使用 PHP 语法。
   将 `std::vector(Type::Int)` 改为 `std::vector<int>()`，将 `#[StdVector(Type::Int)] box $v`
   改为 `std::vector<int> $v`。提供初始化列表时也必须写出类型。三行四列的定长数组写作 `std::array<int, [3, 4]>`。
 - 具名函数和方法可以返回类型匹配的泛型容器，也可用 `std::func<(string): int>` 等签名声明回调参数。
+  参数类型后加 `&` 表示按引用传递，例如 `std::func<(int &, string): void>`。
   普通 Std 容器传参和返回时共享 Box。`std::list` 和 `std::dict` 保留 PHP 数组的写时复制语义。
+- 六种容器转换方法统一使用泛型。将 `$box->toStdVector(Type::Int)` 改为 `$box->toStdVector<int>()`。
+  类名直接写在尖括号里，例如 `$rows->toStdList<User>()`。`Type::*` 仅用于编译期注解。
 - `std::array`、`std::vector`、`std::map` 和 `std::orderedMap` 可校验并导入 PHP 数组，也可复制同型容器或 Box。
-  `$box->toStdVector(Type::Int)` 共享原向量，`std::vector<int>($box)` 创建副本。六个转换方法均保留。
+  `$box->toStdVector<int>()` 共享原向量，`std::vector<int>($box)` 创建副本。
   更新编译器时请同步更新 PHPX 头文件。
 - Native Class 支持仅供 AOT 代码访问的静态属性，请求结束时清理。包含 Native Object 的容器可由局部变量或
   Native Class 静态属性持有，支持按强类型引用传参。
+
+### 容器操作与性能
+
+- 六种容器均支持 `clear()`。Vector、Map 和 OrderedMap 会清空所有元素。定长 Array 保留各维长度，
+  将每个元素重置为默认值。共享这些容器的其他变量也会看到变化。List 和 Dict 清空后仍遵循 PHP 数组的写时复制规则。
+- Vector 和 Map 支持 `reserve($capacity)` 预留容量。Vector 传入预计的元素总数，Map 传入预计的不同键总数。
+  编译器也能为常见循环自动估算 Map 容量，包括按条件写入和多次遍历同一份数据的场景。
+- Map 默认使用 Swiss Tables。从 PHP 数组导入时保留键和值的类型检查，省去重复查找。Map 的遍历顺序不固定。
+  给 `tpc` 传入 `-D PHPX_USE_SWISS_MAP=0` 可切换到 `std::unordered_map`。
+  共享 Map 的代码和扩展须使用相同版本的 PHPX 头文件和相同配置一起重新编译。
 
 ### 异步程序
 
 使用 Embed SAPI 的 bin 程序支持 `$result = async call();` 和 `await $result;`。等待完成后，结果替换变量中的 Promise。
 `std::chan()` 用于收发消息，`std::latch()` 按键收集结果，`std::socket()` 提供协程 I/O。
 编译器自动声明 Swoole 扩展依赖并管理事件循环，运行时要求 Swoole 6.3.0 或更高版本。异步任务中未捕获的异常会终止进程。
-`std::router()` 使用 Swoole 协程 HTTP 服务器和内置 FastRoute。中间件与处理器共享 `Std\Http\Request` 和
+`async { ... }` 代码块拥有独立作用域，按值捕获外部变量。可以单独启动任务，也可以直接赋给简单变量。
+异步调用按书写顺序保存各操作数，不支持引用参数。多个协程可以等待同一个 Promise。任务不能等待自身。
+`Promise::wait()` 直接返回结果并保留 Promise。Promise 和 Latch 的 `wait()` 均可指定超时秒数，超时抛出 `Std\TimeoutException`，任务继续运行。
+`Promise::cancel()` 中断可取消的 I/O 等待，并在目标任务中抛出 `Std\CanceledException`。任务未捕获时进程退出。
+Promise、Channel、Latch、Socket 和 Router 均禁止克隆、序列化及反序列化。
+`std::router()` 创建使用内置 FastRoute 的路由器。先注册路由，再调用 `$app->listen($address, $options)` 绑定端口并运行 HTTP 服务。
+中间件与处理器共享 `Std\Http\Request` 和
 `Std\Http\Response`，通过 `raw()` 可获取驱动原始对象。
+公开的异步类型和异常统一使用 `Std\` 命名空间。在 macOS 上，单进程异步运行时会在创建首个协程前启用 kqueue。
+
+### Windows 构建
+
+- 使用 `--compiler clang-cl` 或 `cpp-compiler: clang-cl` 选择 LLVM 的 clang-cl 驱动。
+  该后端沿用 MSVC 的 ABI 和 `link.exe`，支持项目中 C 和 C++ 源文件的增量编译。
 
 ## 0.10.0
 

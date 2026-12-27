@@ -15,6 +15,7 @@ use TypePhp\Entity\ArgInfo;
 use TypePhp\Entity\FunctionDef;
 use TypePhp\Exception\PlaceHolder;
 use TypePhp\Resolver\Reflection;
+use TypePhp\Syntax\AsyncLowering;
 use TypePhp\Type;
 
 trait CallArgumentGenerator
@@ -249,6 +250,28 @@ trait CallArgumentGenerator
                 return $deferTrailingDefaults ? '' : '{}';
             }
 
+            // A positional literal tail is an ordinary PHP array value. Reuse
+            // the request-local template and let writes detach via array COW.
+            if ($variadicArgCount && $variadicArgIndex !== null
+                && $functionDef->argInfoList[$variadicArgIndex]->undeclared
+                && !$functionDef->argInfoList[$variadicArgIndex]->byRef
+                && !$this->bigintTypes && !$this->decimalTypes) {
+                $items = [];
+                foreach (array_slice($sourceArgs, -$variadicArgCount) as [$index, $key, $arg]) {
+                    if ($index !== $variadicArgIndex || $key !== null || $arg->unpack || $arg->byRef
+                        || !($arg->value instanceof Node\Scalar\Int_ || $arg->value instanceof Node\Scalar\String_
+                            || $arg->value instanceof Node\Scalar\Float_)) {
+                        $items = [];
+                        break;
+                    }
+                    $items[] = new Node\ArrayItem($arg->value);
+                }
+                if ($items) {
+                    array_splice($sourceArgs, -$variadicArgCount);
+                    $defaultArgs[$variadicArgIndex] = $this->parseArray(new Expr\Array_($items));
+                }
+            }
+
             $resolvedArgs = [];
             $variadicVar = null;
             $callableName = $functionDef->displayName ?: $functionDef->getNamespacedName();
@@ -273,12 +296,20 @@ trait CallArgumentGenerator
                 $typedParameter = $this->getArgInfoByIndex($functionDef, $sourceArgIndex);
                 if ($typedParameter?->callbackSignature !== null) {
                     $this->checkCallbackArgument($arg, $typedParameter->callbackSignature);
+                    if (($type = $this->nativeCallbackType($typedParameter->callbackSignature)) !== null) {
+                        $tmp = $this->addTmpVar($type);
+                        $value = $this->parseNativeCallbackValue($arg->value, $typedParameter->callbackSignature);
+                        $this->addBeforeStmtLine($tmp . ' = ' . $value . ';');
+                        $this->addAfterStmtLine($tmp . ' = nullptr;');
+                        $resolvedArgs[$sourceArgIndex] = $tmp;
+                        continue;
+                    }
                 }
                 $this->assertTypedArrayArgument($arg, $typedParameter, $typedParameter?->byRef ?? false, !$functionDef->stub);
                 if ($sourceIndex < $lastHoistingSourceIndex
                     && $arg instanceof Node\Arg
                     && !$arg->unpack
-                    && $this->isSnapshotableVariableRead($arg->value)
+                    && $this->shouldSnapshotCallOperand($arg->value)
                 ) {
                     $paramInfo = $sourceArgIndex === $variadicArgIndex
                         ? $functionDef->argInfoList[$variadicArgIndex]
@@ -291,12 +322,10 @@ trait CallArgumentGenerator
                 }
                 if ($sourceArgIndex !== $variadicArgIndex) {
                     $argInfo = $this->getArgInfo($arg, $nativeFunc, $sourceArgIndex);
-                    $resolvedArgs[$sourceArgIndex] = $this->getTypeConvertedArg(
-                        $arg,
-                        $argInfo,
-                        $callableName,
-                        $sourceArgIndex
-                    );
+                    $value = $this->getTypeConvertedArg($arg, $argInfo, $callableName, $sourceArgIndex);
+                    $resolvedArgs[$sourceArgIndex] = $functionDef->stub
+                        ? $this->checkNativeStubArgument($argInfo, $value, $arg->value)
+                        : $value;
                     continue;
                 }
 
@@ -376,15 +405,42 @@ trait CallArgumentGenerator
 
     // AsyncLowering captures values before launching a task. Passing a copy to
     // a known reference parameter would silently discard a caller-visible write.
-    protected function validateAsyncArguments(Expr\StaticCall $start): void
+    protected function prepareAsyncCall(Expr\StaticCall $start): Expr\StaticCall
     {
         $task = $start->args[0]->value;
+        if ($task instanceof Expr\Closure && $task->getAttribute(AsyncLowering::BLOCK)) {
+            // Blocks have no formal parameters. Their body is compiled in its own scope.
+            return $start;
+        }
         $operands = $start->args[1]->value;
         if (!$task instanceof Expr\ArrowFunction || !$operands instanceof Expr\Array_
             || !$task->expr instanceof Expr\CallLike) {
             throw new \LogicException('Invalid lowered async call');
         }
         $call = $task->expr;
+        if ($call instanceof Expr\FuncCall && $call->name instanceof Expr\Variable) {
+            // The first operand is the callable before AsyncLowering replaced it.
+            $target = $operands->items[0]->value;
+            if ($target instanceof Expr\Closure || $target instanceof Expr\ArrowFunction) {
+                foreach ($target->params as $param) {
+                    if ($param->byRef) {
+                        $this->fatalError($param, 'async does not support reference arguments');
+                    }
+                }
+                return $start;
+            }
+            if ($target instanceof Expr\Variable && is_string($target->name)) {
+                $signature = $this->context->callbackSignatures[$this->parseVariable($target)] ?? null;
+                foreach ($signature['params'] ?? [] as $type) {
+                    if (Type::isAnyRefType($type)) {
+                        $this->fatalError($target, 'async does not support reference arguments');
+                    }
+                }
+                if ($signature !== null) {
+                    return $start;
+                }
+            }
+        }
         if ($call instanceof Expr\MethodCall) {
             // Resolve the receiver in the caller, before it becomes an untyped parameter.
             $call = clone $call;
@@ -393,13 +449,32 @@ trait CallArgumentGenerator
         $function = $this->resolveCalledFunctionDef($call);
         $builtin = $call instanceof Expr\FuncCall && $call->name instanceof Node\Name
             ? $this->resolveStaticFunctionCallTarget($call->name)['target'] : null;
+        if ($function === null && $builtin === null && $call->getArgs() !== []) {
+            return $this->prepareDynamicAsyncCall($start, $call);
+        }
         foreach ($call->getArgs() as $index => $arg) {
             if ($function !== null) {
+                if ($arg->unpack) {
+                    // A spread can supply several parameters, including named
+                    // ones. Checking only the first slot misses later writes.
+                    foreach (array_slice($function->argInfoList, $index) as $parameter) {
+                        if ($parameter->byRef) {
+                            $this->fatalError($arg, 'async does not support reference arguments');
+                        }
+                    }
+                }
                 $parameter = $arg->name === null
                     ? $this->getArgInfoByIndex($function, $index)
                     : $this->findParameterByName($function, $arg->name->name);
                 $byRef = $parameter?->byRef;
             } elseif ($builtin !== null) {
+                if ($arg->unpack) {
+                    foreach (array_slice(Reflection::getFunction($builtin)?->getParameters() ?? [], $index) as $parameter) {
+                        if ($parameter->isPassedByReference()) {
+                            $this->fatalError($arg, 'async does not support reference arguments');
+                        }
+                    }
+                }
                 $byRef = $arg->name === null
                     ? $this->isReferenceArgument($builtin, '', $index)
                     : $this->isReferenceNamedArgument($builtin, '', $arg->name->name);
@@ -410,6 +485,34 @@ trait CallArgumentGenerator
                 $this->fatalError($arg, 'async does not support reference arguments');
             }
         }
+        return $start;
+    }
+
+    // Only unresolved targets need runtime inspection. Refer to captured
+    // operands by index so neither the receiver nor the name is evaluated twice.
+    private function prepareDynamicAsyncCall(Expr\StaticCall $start, Expr\CallLike $call): Expr\StaticCall
+    {
+        $target = [];
+        if ($call instanceof Expr\MethodCall || $call instanceof Expr\StaticCall) {
+            $fixedClass = $call instanceof Expr\StaticCall && $call->class instanceof Node\Name;
+            $target[] = new Node\ArrayItem($fixedClass
+                ? new Expr\ClassConstFetch($call->class, 'class')
+                : new Node\Scalar\Int_(0));
+            $target[] = new Node\ArrayItem($call->name instanceof Node\Identifier
+                ? new Node\Scalar\String_($call->name->name)
+                : new Node\Scalar\Int_($fixedClass ? 0 : 1));
+        }
+        $keys = [];
+        foreach ($call->getArgs() as $index => $arg) {
+            $keys[] = new Node\ArrayItem($arg->name !== null
+                ? new Node\Scalar\String_($arg->name->name)
+                : new Node\Scalar\Int_($arg->unpack ? -1 : $index));
+        }
+        $checked = clone $start;
+        $checked->name = new Node\Identifier('startDynamic');
+        $checked->args[] = new Node\Arg(new Expr\Array_($target));
+        $checked->args[] = new Node\Arg(new Expr\Array_($keys));
+        return $checked;
     }
 
     protected function isReferenceArgument($funcName, $className, $argIndex): bool
@@ -664,12 +767,15 @@ trait CallArgumentGenerator
         bool $separateNamedArgs = true,
         bool $forceArrayArgs = false,
         bool $preserveExistingReferences = false,
+        array $callbackParams = [],
     ): string {
         $this->assertCallArgumentLimit($args);
         // Nested calls need independent bridge identities and commit points.
         // Within one call, typed aliases that share a canonical native root
         // must reuse one RefWrap so Zend observes one reference identity.
-        return $this->context->withTypedRefBridgeScope(function () use ($args, $funcName, $className, $separateNamedArgs, $forceArrayArgs, $preserveExistingReferences): string {
+        return $this->context->withTypedRefBridgeScope(function () use (
+            $args, $funcName, $className, $separateNamedArgs, $forceArrayArgs, $preserveExistingReferences, $callbackParams
+        ): string {
             $afterStmtStart = $this->context->statements->afterCount();
             $list_args = [];
             $arrayArgsVar = null;
@@ -697,6 +803,10 @@ trait CallArgumentGenerator
                 if ($this->isPlaceholderExpr($arg)) {
                     throw new PlaceHolder();
                 }
+                if (isset($callbackParams[$i]) && Type::isAnyRefType($callbackParams[$i])) {
+                    $this->addPositionalCallArg($this->parseReferenceCallArgValue($arg), $arrayArgsVar, $list_args, $forceArrayArgs);
+                    continue;
+                }
                 if (!$arg->unpack && $arg->value instanceof Expr\ConstFetch) {
                     $arg = $this->normalizeBareFunctionCallableArgument(
                         $arg,
@@ -709,9 +819,7 @@ trait CallArgumentGenerator
                     );
                 }
                 $this->validateTypedArrayDynamicArgument($arg, $funcName, $className, $i);
-                if ($this->isVarExpr($arg->value)) {
-                    $this->assertStdContainerDoesNotEscapeNativeObjects($arg, $this->parseIdentifier($arg->value));
-                }
+                $this->assertExprCanBeUsedAsValue($arg->value, 'dynamic call argument');
                 if ($arg->unpack) {
                     if ($hasNamedArg) {
                         $this->fatalError($arg, 'Cannot use argument unpacking after named arguments');
@@ -836,6 +944,7 @@ trait CallArgumentGenerator
                         if ($arg->value->dim === null) {
                             $this->fatalError($arg, 'Array dimension must be a constant expression');
                         }
+                        $this->assertStringOffsetWritable($arg->value);
                         $this->addPositionalCallArg($array . '.itemRef(' . $this->identifierToStr($arg->value->dim) . ')', $arrayArgsVar, $list_args, $forceArrayArgs);
                         continue;
                     }
@@ -1019,6 +1128,12 @@ trait CallArgumentGenerator
                 'Native objects cannot cross a dynamic PHP/ZendVM call boundary'
             );
         }
+        // Foo::class is a literal name. It never loads or resolves Foo at runtime.
+        if ($arg->value instanceof Expr\ClassConstFetch && $arg->value->name instanceof Node\Identifier
+            && strcasecmp($arg->value->name->name, 'class') === 0 && $this->isHoistSafeClassConstFetch($arg->value)
+            && $this->context->getMaterializedExpression($arg->value) === null) {
+            return $this->parseArg($arg);
+        }
         // An immutable literal can initialize its argument slot directly.
         // Its cached template has no receiver or runtime reads to snapshot.
         if ($arg->value instanceof Expr\Array_ && !$this->bigintTypes && !$this->decimalTypes
@@ -1045,11 +1160,21 @@ trait CallArgumentGenerator
         int $argIndex,
         int $lastHoistingArgIndex,
     ): string {
-        if ($argIndex < $lastHoistingArgIndex && $this->isSnapshotableVariableRead($arg->value)) {
+        if ($argIndex < $lastHoistingArgIndex && $this->shouldSnapshotCallOperand($arg->value)) {
             $expr = $this->parseOrderedOperand($arg->value, false, true);
             return $this->materializeCallArgValue($arg->value, $expr);
         }
         return $this->parseCallArgValue($arg);
+    }
+
+    private function shouldSnapshotCallOperand(Expr $value): bool
+    {
+        // A later pop/remove can invalidate a previously read slot before the call.
+        // Native pointers are materialized separately by the Native argument path.
+        return $this->isSnapshotableVariableRead($value)
+            || ($value instanceof Expr\ArrayDimFetch && $this->isStdContainerExpr($value)
+                && $this->getStdArrayDimFetchContainerInfo($value) === null
+                && !$this->isNativeObjectClass($this->detectClassOfExpr($value)));
     }
 
     protected function materializeCallArgValue(NodeAbstract $value, string $expr): string
@@ -1125,6 +1250,7 @@ trait CallArgumentGenerator
             if ($arg->value->dim === null) {
                 $this->fatalError($arg, 'Array dimension must be a constant expression');
             }
+            $this->assertStringOffsetWritable($arg->value);
             return $array . '.itemRef(' . $this->identifierToStr($arg->value->dim) . ')';
         }
 
@@ -1196,6 +1322,7 @@ trait CallArgumentGenerator
             if ($inner->dim === null) {
                 $this->fatalError($arg, 'Array dimension must be a constant expression');
             }
+            $this->assertStringOffsetWritable($inner);
             return $array . '.itemRef(' . $this->identifierToStr($inner->dim) . ')';
         }
         return null;
@@ -1254,20 +1381,8 @@ trait CallArgumentGenerator
 
     protected function parseArg(Node\Arg $arg): string
     {
-        if ($this->isArrayDimFetch($arg->value) and $this->isStdContainerExpr($arg->value)) {
-            if ($this->isStdArrayExpr($arg->value)) {
-                $valueExpr = $this->parseStdArrayDimFetch($arg->value);
-                $attr = $arg->value->getAttribute('stdArrayDimFetch');
-                if ($attr['accessLevel'] === $attr['totalLevel']) {
-                    return $this->convertExprFromType($this->getStdContainerVarInfo($attr['var'])['type'], $valueExpr);
-                } else {
-                    return $this->convertArrayExpr($valueExpr);
-                }
-            } else {
-                $valueExpr = $this->parseStdContainerDimFetch($arg->value);
-                $attr = $arg->value->getAttribute('stdContainerDimFetch');
-                return $this->convertExprFromType($this->getStdContainerVarInfo($attr['var'])['type'], $valueExpr);
-            }
+        if ($arg->value instanceof Expr\ArrayDimFetch && ($element = $this->stdElementInfo($arg->value)) !== null) {
+            return $this->convertExprFromType($element['type'], $this->parseStdContainerDimFetch($arg->value));
         }
         $expr = $this->parseIdentifier($arg->value);
         if ($this->isVarExpr($arg->value) and $arg->value->name === 'GLOBALS') {

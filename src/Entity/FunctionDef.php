@@ -17,6 +17,8 @@ class FunctionDef
     public string $returnType;
     /** Full Std or typed PHP-array return contract, independent of the storage ABI. */
     public ?array $containerReturn = null;
+    /** @var array{params: list<string>, result: string}|null */
+    public ?array $callbackReturn = null;
 
     /**
      * @var array<ArgInfo>
@@ -26,6 +28,8 @@ class FunctionDef
     public string $params = '';
     public string $namespace;
     public bool $method = false;
+    /** Explicit #[Native] free function, including signatures with only scalar types. */
+    public bool $nativeOnly = false;
     /** Abstract method contract; it has metadata/default helpers but no C++ body symbol. */
     public bool $abstractMethod = false;
     /** Fully-qualified declaring class for methods; empty for free functions. */
@@ -42,6 +46,14 @@ class FunctionDef
     public bool $returnTypeUndeclared = false;
     public bool $returnsByRef = false;
     public bool $generator = false;
+    /** @var array{string, int}|null Sole operation of a non-escaping integer reference update. */
+    public ?array $integerReferenceUpdate = null;
+    /** A free function whose entire body constructs and throws an exception. */
+    public bool $throwFactory = false;
+    /** Pure scalar return expression with no user calls or observable Zend frame. */
+    public bool $integerLeafCallback = false;
+    /** @var array{string, int, int}|null Binary operator and its two parameter positions. */
+    public ?array $integerBinaryLeaf = null;
     /** The call result must not be discarded as a statement expression. */
     public bool $mustUse = false;
     /** This instance method may not mutate its receiver. */

@@ -7,6 +7,7 @@
 
 namespace TypePhp\Parser;
 
+use TypePhp\Generator\StringLiteralGenerator;
 use TypePhp\Type;
 
 use PhpParser\Node;
@@ -159,8 +160,177 @@ trait SelectionExpressionTrait
         return '(' . $receiver . '.isObject() ? ' . $value . ' : php::Var{})';
     }
 
+    /** @return array{string, string, string}|null Leaf kind, key and intermediate BP_VAR_IS arguments. */
+    private function nestedPresenceArguments(NodeAbstract $expr): ?array
+    {
+        if ((!$expr instanceof Expr\PropertyFetch && !$expr instanceof Expr\ArrayDimFetch)
+            || (!$expr->var instanceof Expr\PropertyFetch && !$expr->var instanceof Expr\ArrayDimFetch)
+            || $this->classDef?->trait || $this->classDef?->nativeObject || $this->isWasiTarget()
+            || $this->context->getMaterializedExpression($expr) !== null
+            || $this->context->getMaterializedExpression($expr->var) !== null
+            || $this->getTypedArrayReadDefinition($expr) !== null) {
+            return null;
+        }
+        $parent = $expr->var;
+        // A declared array can be probed through the same BP_VAR_IS site
+        // as a mixed property. Never cache the property or its array across calls.
+        if ($expr instanceof Expr\ArrayDimFetch && $parent instanceof Expr\PropertyFetch
+            && $parent->var instanceof Expr\Variable && $parent->var->name === 'this'
+            && $parent->name instanceof Node\Identifier && !$this->context->inClosure
+            && $this->context->getMaterializedExpression($parent->var) === null
+            && ($field = $this->findReadablePropertyDefinition($parent)) !== null
+            && $field->type === Type::ARRAY && !$field->typedArray && !$field->isStatic()
+            && !$field->virtual && !$field->getter && !$field->setter
+            && ($key = $this->arrayProbeKey($expr->dim)) !== null) {
+            return ['dim', $key, $this->parseIdentifier($parent->var) . ', ' . $this->propertyProbeMember($parent->name)];
+        }
+        if ($this->detectTypeOfExpr($parent) !== Type::VAR || $this->detectDeclaredClassOfExpr($parent) !== '') {
+            return null;
+        }
+        if ($expr instanceof Expr\ArrayDimFetch) {
+            if (!$parent instanceof Expr\PropertyFetch || ($key = $this->arrayProbeKey($expr->dim)) === null
+                || ($source = $this->propertyProbeArguments($parent)) === null) {
+                return null;
+            }
+            $kind = 'dim';
+        } else {
+            if (!$expr->name instanceof Node\Identifier) {
+                return null;
+            }
+            if ($parent instanceof Expr\ArrayDimFetch) {
+                if (!$parent->var instanceof Expr\Variable || $parent->dim instanceof Expr\PropertyFetch
+                    || $this->context->getMaterializedExpression($parent->var) !== null) {
+                    return null;
+                }
+                $source = $this->getArrayProbeArguments($parent);
+            } else {
+                $source = $this->propertyProbeArguments($parent);
+            }
+            if ($source === null) {
+                return null;
+            }
+            $key = $this->propertyProbeMember($expr->name);
+            $kind = 'property';
+        }
+        return [$kind, $key, $source];
+    }
+
+    protected function parseNestedFieldPresence(NodeAbstract $expr, bool $empty, ?string $result = null): ?string
+    {
+        $operands = $this->nestedPresenceArguments($expr);
+        if ($operands === null) {
+            return null;
+        }
+        [$kind, $key, $source] = $operands;
+        $args = $key . ', ' . $source;
+        if ($result !== null) {
+            return 'typephp_fetch_nested_' . $kind . '(' . $result . ', ' . $args . ')';
+        }
+        $op = $empty ? 'php::PROP_EMPTY' : 'php::PROP_ISSET';
+        return ($empty ? '!' : '') . 'typephp_has_nested_' . $kind . '(' . $op . ', ' . $args . ')';
+    }
+
+    /** In a coalesce probe, a non-object stops a literal property chain without evaluating user code. */
+    private function nullsafeProbeArguments(NodeAbstract $leaf): ?string
+    {
+        $nodes = [];
+        $base = $leaf;
+        while ($base instanceof Expr\PropertyFetch || $base instanceof Expr\NullsafePropertyFetch) {
+            if (count($nodes) === 2 || !$base->name instanceof Node\Identifier
+                || $this->context->getMaterializedExpression($base) !== null) {
+                return null;
+            }
+            $nodes[] = $base;
+            $base = $base->var;
+        }
+        if (!$base instanceof Expr\Variable || !is_string($base->name) || $this->isSuperGlobal($base->name)
+            || $this->classDef?->trait || $this->classDef?->isNative()
+            || $this->context->getMaterializedExpression($base) !== null) {
+            return null;
+        }
+        $receiver = $this->parseIdentifier($base);
+        $class = $this->detectDeclaredClassOfExpr($base);
+        if (!($class === '' && $this->isPlainMixedLocal($base, $receiver))
+            && !(strcasecmp(ltrim($class, '\\'), 'stdClass') === 0 && $this->isPureCompositionValue($base, Type::OBJECT))) {
+            return null;
+        }
+        $this->checkNullsafePropertyAccesses($base, array_reverse($nodes));
+        $source = $receiver . ', ' . $this->propertyProbeMember(array_pop($nodes)->name);
+        return $nodes ? $this->propertyProbeMember($leaf->name) . ', ' . $source : $source;
+    }
+
+    /** Only stable local receivers and keys may be passed to a single BP_VAR_IS read. */
+    private function coalesceReadArguments(Expr\BinaryOp\Coalesce $expr): ?string
+    {
+        if ($this->isWasiTarget() || $this->context->getMaterializedExpression($expr) !== null
+            || $this->getCoalesceResultType($expr) !== Type::VAR) {
+            return null;
+        }
+        $left = $expr->left;
+        if (($left instanceof Expr\PropertyFetch || $left instanceof Expr\NullsafePropertyFetch)
+            && $this->containsNullsafeChain($left)) {
+            return $this->nullsafeProbeArguments($left);
+        }
+        if ($left instanceof Expr\ArrayDimFetch) {
+            return $this->mixedDimensionReadArguments($left, exactStringKey: true);
+        }
+        if ($left instanceof Expr\Variable && is_string($left->name) && !$this->isSuperGlobal($left->name)) {
+            $name = $this->parseIdentifier($left);
+            return $this->isPlainMixedLocal($left, $name) && $this->detectTypeOfExpr($left) === Type::VAR
+                ? $name : null;
+        }
+        if ($left instanceof Expr\PropertyFetch
+            && ($nested = $this->nestedPresenceArguments($left)) !== null) {
+            [, $member, $source] = $nested;
+            return $member . ', ' . $source;
+        }
+        return $this->propertyProbeArguments($left);
+    }
+
+    private function tryLiteralCoalesce(Expr\BinaryOp\Coalesce $expr, string $type = Type::VAR): ?string
+    {
+        $right = $expr->right;
+        // A truth test can fold a literal default without converting the selected value twice.
+        // The value form must preserve the type of either selected operand.
+        $literal = match (true) {
+            $right instanceof Node\Scalar\String_ => Type::STR,
+            $this->isScalarBool($right) => Type::BOOL,
+            $this->isNull($right) => Type::VAR,
+            $right instanceof Expr\Array_ && !$right->items => Type::ARRAY,
+            $right instanceof Node\Scalar\Int_ && $this->getNativeType(Type::INT) === Type::INT
+                && $this->detectTypeOfExpr($right) === Type::INT => Type::INT,
+            default => null,
+        };
+        if ($literal === null || $this->context->getMaterializedExpression($right) !== null
+            || ($type !== Type::VAR && $type !== Type::BOOL && $type !== $literal)
+            || ($args = $this->coalesceReadArguments($expr)) === null) {
+            return null;
+        }
+        if ($type === Type::BOOL) {
+            $fallback = match ($literal) {
+                Type::BOOL => $this->nativeBoolLiteral($right),
+                Type::STR, Type::INT => $this->escapeBool((bool) $right->value),
+                default => 'false', // null or []
+            };
+            return 'typephp_field_or<php::Bool>(' . $fallback . ', ' . $args . ')';
+        }
+        $fallback = match ($literal) {
+            Type::VAR => 'nullptr',
+            Type::BOOL => $this->nativeBoolLiteral($right),
+            Type::ARRAY => 'php::Array::emptyValue()',
+            default => $this->parseExpr($right),
+        };
+        $target = $type === Type::VAR ? 'typephp_field_or' : 'typephp_field_or<' . $type . '>';
+        return $target . '(' . $fallback . ', ' . $args . ')';
+    }
+
     protected function parseCoalesceSelection(Expr\BinaryOp\Coalesce $expr, string $type): string
     {
+        if ($type === Type::VAR && ($value = $this->tryLiteralCoalesce($expr)) !== null) {
+            $expr->setAttribute(self::ATTR_LOWERED_TYPE, Type::VAR);
+            $expr->setAttribute(self::ATTR_OWNED_RESULT, true);
+            return $value;
+        }
         $result = $this->addTmpVar($type);
         $objectClass = $type === Type::OBJECT ? $this->getCoalesceObjectClass($expr) : '';
         if ($objectClass !== '') {
@@ -174,6 +344,9 @@ trait SelectionExpressionTrait
             }
             if ($type === Type::VAR && ($args = $this->propertyProbeArguments($left)) !== null) {
                 $presence = 'typephp_fetch_property(' . $result . ', ' . $args . ')';
+                return $result;
+            }
+            if ($type === Type::VAR && ($presence = $this->parseNestedFieldPresence($left, false, $result)) !== null) {
                 return $result;
             }
             if ($left instanceof Expr\ArrayDimFetch
@@ -231,7 +404,7 @@ trait SelectionExpressionTrait
         $selected = $probe;
         $propertyArray = $this->getTypedArrayPropertyReadDefinition($expr->left);
         if ($propertyArray !== null) {
-            $selected = $this->convertTypedArrayPropertyValue(
+            $selected = $this->checkedGenericValue(
                 $propertyArray['type'], $propertyArray['class'] ?? '', $probe,
             );
         }
@@ -253,6 +426,14 @@ trait SelectionExpressionTrait
 
     protected function parseTernary(Expr\Ternary $expr): string
     {
+        // Boxing a Native pointer as a Zend value can silently select the
+        // C++ bool constructor. Require a common pointer type before lowering.
+        $nativeClass = $this->detectClassOfExpr($expr);
+        $nativeSelection = $this->isNativeObjectClass($nativeClass);
+        if (!$nativeSelection && ($this->isNativeObjectClass($this->detectClassOfExpr($expr->if ?? $expr->cond))
+            || $this->isNativeObjectClass($this->detectClassOfExpr($expr->else)))) {
+            $this->fatalError($expr, 'Native object ternary branches require a common Native class or null');
+        }
         if ($expr->if === null) {
             return $this->parseValueSelection($expr, $expr->cond, $expr->else, self::OP_NOT_EMPTY);
         }
@@ -261,22 +442,22 @@ trait SelectionExpressionTrait
         $this->assertExprCanBeUsedAsValue($expr->else, 'ternary branch');
         $ifType = $this->detectTypeOfExpr($expr->if);
         $elseType = $this->detectTypeOfExpr($expr->else);
-        $nativeClass = $this->detectClassOfExpr($expr);
-        $nativeSelection = $this->isNativeObjectClass($nativeClass);
         $typeChanged = !$nativeSelection && $ifType !== $elseType;
-        [$cond, $condBeforeStmts, $condAfterStmts] = $this->parseExprWithCapturedStmts($expr->cond);
+        [$cond, $condBeforeStmts, $condAfterStmts] = $this->captureStmtLines(
+            fn() => $this->tryFieldCast($expr->cond, Type::BOOL) ?? $this->parseExprAsValue($expr->cond),
+        );
         [$if, $ifBeforeStmts, $ifAfterStmts] = $this->parseExprWithCapturedStmts($expr->if);
         [$else, $elseBeforeStmts, $elseAfterStmts] = $this->parseExprWithCapturedStmts($expr->else);
 
         if ($nativeSelection) {
-            $pointerType = $this->getNativeObjectPointerType($nativeClass);
+            $pointerType = $this->getNativeStorageType($nativeClass);
             if ($this->isNull($expr->if)) {
-                $if = 'nullptr';
+                $if = $this->nativeNull($nativeClass);
             } else {
                 $if = 'static_cast<' . $pointerType . '>(' . $if . ')';
             }
             if ($this->isNull($expr->else)) {
-                $else = 'nullptr';
+                $else = $this->nativeNull($nativeClass);
             } else {
                 $else = 'static_cast<' . $pointerType . '>(' . $else . ')';
             }
@@ -286,9 +467,19 @@ trait SelectionExpressionTrait
         $ifStorageType = $this->getLoweredExpressionType($expr->if);
         $elseStorageType = $this->getLoweredExpressionType($expr->else);
         $expr->setAttribute(self::ATTR_LOWERED_TYPE, $nativeSelection
-            ? $this->getNativeObjectPointerType($nativeClass)
+            ? $this->getNativeStorageType($nativeClass)
             : ($typeChanged ? Type::VAR : ($ifStorageType === $elseStorageType ? $ifStorageType : null)));
         if (!$hasBranchStmts && $typeChanged) {
+            // Box a literal from its stable zend_string directly, without
+            // copying through a second Variant on each iteration.
+            if (!$this->isWasiTarget() && !$this->noLiteralStrings && $this->context->inContinuableLoop) {
+                if ($expr->if instanceof Node\Scalar\String_ && str_starts_with($if, self::LITERAL_STRING_GETTER . '(')) {
+                    $if = $this->literalStringPointer($if);
+                }
+                if ($expr->else instanceof Node\Scalar\String_ && str_starts_with($else, self::LITERAL_STRING_GETTER . '(')) {
+                    $else = $this->literalStringPointer($else);
+                }
+            }
             $if = 'php::Var(' . $if . ')';
             $else = 'php::Var(' . $else . ')';
         } elseif (!$hasBranchStmts && !$nativeSelection && $ifType === $elseType
@@ -301,7 +492,7 @@ trait SelectionExpressionTrait
             // REF and VOID are expression implementation types, not valid
             // by-value result types for the materializing lambda.
             $ternaryType = $nativeSelection
-                ? $this->getNativeObjectPointerType($nativeClass)
+                ? $this->getNativeStorageType($nativeClass)
                 : $this->getSelectionStorageType($this->getNormalAssignType($typeChanged ? Type::VAR : $ifType));
             $expr->setAttribute(self::ATTR_LOWERED_TYPE, $ternaryType);
             $code = '[&]() -> ' . $ternaryType . ' {' . PHP_EOL;
@@ -326,6 +517,13 @@ trait SelectionExpressionTrait
             $this->indentLevel--;
             $code .= $this->getIndent() . '}()';
             return $code;
+        }
+        // A native scalar selected by value can be appended without a
+        // Variant temporary. PHP type declarations alone cannot prove this.
+        if (!$typeChanged && $this->isNativeType($ifType)
+            && $this->getNativeScalarOperandType($expr->if, $if) === $ifType
+            && $this->getNativeScalarOperandType($expr->else, $else) === $ifType) {
+            $expr->setAttribute(self::ATTR_OWNED_RESULT, true);
         }
         $cond = $this->convertConditionExpr($expr->cond, $cond);
         return '(' . $cond . ') ? (' . $if . ') : (' . $else . ')';
@@ -372,14 +570,23 @@ trait SelectionExpressionTrait
         return $code;
     }
 
-    protected function parseMatch(Expr\Match_ $expr): string
+    protected function parseMatch(Expr\Match_ $expr, ?array $callback = null): string
     {
         $nativeClass = $this->detectClassOfExpr($expr);
         $nativeSelection = $this->isNativeObjectClass($nativeClass);
         $conditionNativeClass = $this->detectClassOfExpr($expr->cond);
         $nativeCondition = $this->isNativeObjectClass($conditionNativeClass);
-        if ($nativeSelection) {
-            $returnType = $this->getNativeObjectPointerType($nativeClass);
+        if ($this->nativeEnumDeclarations && !$nativeSelection) {
+            foreach ($expr->arms as $arm) {
+                if ($this->isNativeEnum($this->detectClassOfExpr($arm->body))) {
+                    $this->fatalError($arm->body, 'Native enum match arms must have a common enum type or null');
+                }
+            }
+        }
+        if ($callback !== null) {
+            $returnType = $this->nativeCallbackType($callback);
+        } elseif ($nativeSelection) {
+            $returnType = $this->getNativeStorageType($nativeClass);
         } else {
             $inferredType = $this->detectTypeOfExpr($expr);
             $returnType = $this->getSelectionStorageType($this->getNormalAssignType($inferredType));
@@ -389,14 +596,18 @@ trait SelectionExpressionTrait
         [$var, $subjectBefore, $subjectAfter] = $this->parseExprWithCapturedStmts($expr->cond);
         $this->appendCapturedStmtLinesToContext($subjectBefore);
         $conditionType = $this->getMatchScalarStorageType($expr->cond);
-        if ($this->isVarExpr($expr->cond)) {
-            if (!$this->hasVar($var)) {
-                $this->errorUndefinedVariable($expr->cond);
-            }
-        } else {
+        $local = $this->isVarExpr($expr->cond);
+        if ($local && !$this->hasVar($var)) {
+            $this->errorUndefinedVariable($expr->cond);
+        }
+        $caseValues = null;
+        if (!$nativeCondition && $conditionType === Type::VAR && !$subjectBefore && !$subjectAfter
+            && $this->canOptimizeRowBuiltins() && ($plan = $this->literalMatchDispatch($expr, $var)) !== null) {
+            [$var, $caseValues] = $plan;
+        } elseif (!$local) {
             if ($nativeCondition) {
                 $tmpVar = $this->genTmpVarName();
-                $this->addLocalVar($tmpVar, $this->getNativeObjectPointerType($conditionNativeClass));
+                $this->addLocalVar($tmpVar, $this->getNativeStorageType($conditionNativeClass));
                 $this->addNativeObject($tmpVar, $conditionNativeClass);
             } else {
                 $tmpVar = $this->addTmpVar($conditionType);
@@ -405,15 +616,23 @@ trait SelectionExpressionTrait
             $var = $tmpVar;
         }
         $this->appendCapturedStmtLinesToContext($subjectAfter);
-        $caseValues = $conditionType === Type::INT ? $this->getNativeMatchCaseValues($expr) : null;
+        if ($conditionType === Type::INT) {
+            $caseValues = $this->getNativeMatchCaseValues($expr);
+        }
 
+        if ($this->isNativeEnum($conditionNativeClass)) {
+            $caseValues = $this->nativeEnumMatchCases($expr, $conditionNativeClass);
+        }
+        $emitArm = fn(Expr $body) => $callback !== null
+            ? $this->nativeCallbackArm($body, $callback)
+            : $this->formatMatchReturn($body, $nativeClass, $returnType);
         $code = '[&]() -> ' . $returnType . ' {' . PHP_EOL;
         $code .= $this->withIndentedBlock(function () use (
-            $expr, $var, $nativeCondition, $conditionNativeClass,
+            $expr, $var, $nativeCondition, $conditionNativeClass, $emitArm,
             $nativeClass, $nativeSelection, $returnType, $conditionType, $caseValues,
         ): string {
             $code = $caseValues !== null
-                ? $this->formatNativeMatchArms($expr, $var, $caseValues, $nativeClass, $returnType)
+                ? $this->formatNativeMatchArms($expr, $var, $caseValues, $emitArm)
                 : '';
             $default = null;
             foreach ($expr->arms as $arm) {
@@ -444,7 +663,7 @@ trait SelectionExpressionTrait
                             $condClass = $this->detectClassOfExpr($cond);
                             if ($nativeCondition && $this->isNativeObjectClass($condClass)) {
                                 $condTmpVar = $this->genTmpVarName();
-                                $this->addLocalVar($condTmpVar, $this->getNativeObjectPointerType($condClass));
+                                $this->addLocalVar($condTmpVar, $this->getNativeStorageType($condClass));
                                 $this->addNativeObject($condTmpVar, $condClass);
                             } else {
                                 $condTmpVar = $this->addTmpVar($armType);
@@ -456,7 +675,7 @@ trait SelectionExpressionTrait
                         if ($nativeCondition) {
                             $condClass = $this->detectClassOfExpr($cond);
                             if ($this->isNull($cond)) {
-                                $comparison = $var . ' == nullptr';
+                                $comparison = $var . ' == ' . $this->nativeNull($conditionNativeClass);
                             } elseif ($this->isNativeObjectClass($condClass)
                                 && ($this->isObjectClassStaticallyAssignableTo($condClass, $conditionNativeClass)
                                     || $this->isObjectClassStaticallyAssignableTo($conditionNativeClass, $condClass))
@@ -487,7 +706,7 @@ trait SelectionExpressionTrait
                 }
                 $code .= $this->getIndent() . 'if (' . $matched . ') {' . PHP_EOL;
                 $code .= $this->withIndentedBlock(
-                    fn() => $this->formatMatchReturn($arm->body, $nativeClass, $returnType),
+                    fn() => $emitArm($arm->body),
                 );
                 $code .= $this->getIndent() . '}' . PHP_EOL;
             }
@@ -495,7 +714,7 @@ trait SelectionExpressionTrait
             if ($default) {
                 $code .= $this->getIndent() . '{' . PHP_EOL;
                 $code .= $this->withIndentedBlock(
-                    fn() => $this->formatMatchReturn($default, $nativeClass, $returnType),
+                    fn() => $emitArm($default),
                 );
                 $code .= $this->getIndent() . '}' . PHP_EOL;
             } else {
@@ -504,7 +723,7 @@ trait SelectionExpressionTrait
                     $code = '';
                     if ($nativeSelection) {
                         $code .= $this->getIndent() . 'php::throwException("UnhandledMatchError", "Unhandled match case");' . PHP_EOL
-                            . $this->getIndent() . 'return nullptr;' . PHP_EOL;
+                            . $this->getIndent() . 'return {};' . PHP_EOL;
                     } elseif ($returnType === Type::VAR) {
                         $code .= $this->getIndent() . 'return php::throwException("UnhandledMatchError", "Unhandled match case");' . PHP_EOL;
                     } else {
@@ -520,6 +739,100 @@ trait SelectionExpressionTrait
         $code .= $this->getIndent() . '}()';
 
         return $code;
+    }
+
+    /** Strict scalar comparison shared by match arms and literal membership tests. */
+    private function literalIdentityTest(Expr $label): ?string
+    {
+        if ($this->context->getMaterializedExpression($label) !== null) {
+            return null;
+        }
+        if ($label instanceof Node\Scalar\Int_ && $this->isNativeIntegerValue($label)) {
+            return '(Z_TYPE_P(subject) == IS_LONG && Z_LVAL_P(subject) == ' . $this->parseIdentifier($label) . ')';
+        }
+        if ($label instanceof Node\Scalar\String_ && StringLiteralGenerator::fitsLiteral($label->value)) {
+            return '(Z_TYPE_P(subject) == IS_STRING && zend_string_equals_literal(Z_STR_P(subject), '
+                . $this->genCharPtr($label->value, true) . '))';
+        }
+        if ($this->isNull($label)) {
+            return 'Z_TYPE_P(subject) == IS_NULL';
+        }
+        if (($bool = $this->nativeBoolLiteral($label)) !== null) {
+            return 'Z_TYPE_P(subject) == ' . ($bool === 'true' ? 'IS_TRUE' : 'IS_FALSE');
+        }
+        return null;
+    }
+
+    /**
+     * Only literal conditions may be tested on a borrowed slot. Keep source
+     * order for duplicate labels. The default is evaluated after every test.
+     * @return array<int, string>|null Tests by arm index, excluding default.
+     */
+    private function literalMatchTests(Expr\Match_ $expr): ?array
+    {
+        $conditions = [];
+        foreach ($expr->arms as $index => $arm) {
+            if ($arm->conds === null) {
+                continue;
+            }
+            $tests = [];
+            foreach ($arm->conds as $label) {
+                if (($test = $this->literalIdentityTest($label)) === null) {
+                    return null;
+                }
+                $tests[] = $test;
+            }
+            $conditions[$index] = implode(' || ', $tests);
+        }
+        return $conditions ?: null;
+    }
+
+    /** @return array{string, array<int, list<int>>}|null */
+    private function literalMatchDispatch(Expr\Match_ $expr, string $read): ?array
+    {
+        $source = $expr->cond;
+        $input = null;
+        $path = null;
+        if ($this->context->getMaterializedExpression($expr) !== null) {
+            return null;
+        }
+        if ($source instanceof Expr\ArrayDimFetch) {
+            if (($path = $this->rowFieldPath($source, $input)) === null) {
+                return null;
+            }
+        } elseif (!$this->isPlainMixedLocal($source, $read)) {
+            return null;
+        }
+        if (($tests = $this->literalMatchTests($expr)) === null) {
+            return null;
+        }
+        $cases = [];
+        $dispatch = '';
+        foreach ($tests as $index => $test) {
+            $dispatch .= 'if (' . $test . ') return ' . $index . '; ';
+            $cases[$index] = [$index];
+        }
+        // Save only the index before an arm can call PHP or change the row.
+        $indexVar = $this->addTmpVar(Type::INT);
+        $dispatch .= 'return -1;';
+        if ($path === null) {
+            $this->addBeforeStmtLine($indexVar . ' = [](const zval *subject) { ' . $dispatch
+                . ' }(' . $read . '.unwrap_ptr());');
+        } else {
+            // Non-array receivers need the ordinary read. Retain objects and
+            // arrays through the arm, including temporary ArrayAccess results.
+            if ($source->var instanceof Expr\Variable && ($args = $this->mixedDimensionReadArguments($source)) !== null) {
+                $read = $this->selectionOffsetRead($source, $args, false) ?? $read;
+            }
+            $owned = $this->addTmpVar(Type::VAR);
+            $this->addBeforeStmtLine($indexVar . ' = [](const zval *subject, auto fallback) { '
+                . 'if (UNEXPECTED(!subject || subject == php::undef() || Z_TYPE_P(subject) >= IS_ARRAY)) subject = fallback(); '
+                . $dispatch . ' }(php::detail::probeDim(' . $input . '.unwrap_ptr(), ' . $path . '), '
+                . '[&]() { ' . $owned . ' = ' . $read . '; return ' . $owned . '.unwrap_ptr(); });');
+            $this->addAfterStmtLine('if (UNEXPECTED(Z_REFCOUNTED_P(' . $owned . '.ptr()))) '
+                . $this->getTemporaryCleanup($owned));
+        }
+        return [$indexVar, $cases];
     }
 
     private function getMatchScalarStorageType(NodeAbstract $expr): string
@@ -553,24 +866,42 @@ trait SelectionExpressionTrait
         return count($seen) >= 3 ? $values : null;
     }
 
-    /** @param array<int, list<int>> $caseValues */
+    /** @return array<int, list<string>>|null */
+    private function nativeEnumMatchCases(Expr\Match_ $expr, string $class): ?array
+    {
+        $values = $seen = [];
+        foreach ($expr->arms as $index => $arm) {
+            foreach ($arm->conds ?? [] as $condition) {
+                if (!$condition instanceof Expr\ClassConstFetch || !$condition->name instanceof Node\Identifier
+                    || strcasecmp($this->nativeEnumTarget($condition->class), $class) !== 0
+                    || !array_key_exists($name = $condition->name->name, $this->getClass($class)->enumCases)
+                    || isset($seen[$name])) {
+                    return null;
+                }
+                $values[$index][] = $this->nativeEnumCase($class, $name);
+                $seen[$name] = true;
+            }
+        }
+        return $values ?: null;
+    }
+
+    /** @param array<int, list<int|string>> $caseValues */
     private function formatNativeMatchArms(
         Expr\Match_ $expr,
         string $var,
         array $caseValues,
-        string $nativeClass,
-        string $returnType,
+        callable $emitArm,
     ): string {
         $code = $this->getIndent() . 'switch (' . $var . ') {' . PHP_EOL;
-        $code .= $this->withIndentedBlock(function () use ($expr, $caseValues, $nativeClass, $returnType): string {
+        $code .= $this->withIndentedBlock(function () use ($expr, $caseValues, $emitArm): string {
             $code = '';
             foreach ($caseValues as $index => $values) {
                 foreach ($values as $value) {
-                    $code .= $this->getIndent() . 'case ' . $this->genIntegerLiteral($value) . ':' . PHP_EOL;
+                    $code .= $this->getIndent() . 'case ' . (is_int($value) ? $this->genIntegerLiteral($value) : $value) . ':' . PHP_EOL;
                 }
                 $code .= $this->getIndent() . '{' . PHP_EOL;
                 $code .= $this->withIndentedBlock(
-                    fn() => $this->formatMatchReturn($expr->arms[$index]->body, $nativeClass, $returnType),
+                    fn() => $emitArm($expr->arms[$index]->body),
                 );
                 $code .= $this->getIndent() . '}' . PHP_EOL;
             }
@@ -588,7 +919,7 @@ trait SelectionExpressionTrait
             $code = $this->formatCapturedStmtLines($beforeStmts);
             if ($nativeClass !== '') {
                 $code .= $this->getIndent() . $value . ';' . PHP_EOL;
-                $code .= $this->getIndent() . 'return nullptr;' . PHP_EOL;
+                $code .= $this->getIndent() . 'return {};' . PHP_EOL;
             } elseif ($returnType === Type::VAR) {
                 $code .= $this->getIndent() . 'return ' . $value . ';' . PHP_EOL;
             } else {
@@ -599,7 +930,7 @@ trait SelectionExpressionTrait
         }
         [$value, $beforeStmts, $afterStmts] = $this->parseExprWithCapturedStmts($body);
         if ($nativeClass !== '' && $this->isNull($body)) {
-            $value = 'nullptr';
+            $value = $this->nativeNull($nativeClass);
         } elseif ($nativeClass === '' && $returnType !== Type::VAR && $returnType !== Type::OBJECT) {
             $provenType = $this->getLoweredExpressionType($body);
             if ($provenType === null && $this->isVarExpr($body) && is_string($body->name) && $this->hasVar($body->name)) {
@@ -613,7 +944,7 @@ trait SelectionExpressionTrait
         if ($afterStmts) {
             if ($nativeClass !== '') {
                 $tmpVar = $this->genTmpVarName();
-                $this->addLocalVar($tmpVar, $this->getNativeObjectPointerType($nativeClass));
+                $this->addLocalVar($tmpVar, $this->getNativeStorageType($nativeClass));
                 $this->addNativeObject($tmpVar, $nativeClass);
             } else {
                 $tmpVar = $this->addTmpVar($returnType);
@@ -627,6 +958,25 @@ trait SelectionExpressionTrait
         return $code;
     }
 
+
+    /**
+     * A direct read must distinguish a missing bucket from a stored null.
+     * Never keep a borrowed slot across a call to the error handler.
+     */
+    private function selectionOffsetRead(Expr\ArrayDimFetch $field, string $args, bool $nullTest): ?string
+    {
+        if (!$field->var instanceof Expr\Variable || !$this->isRowFieldKey($field->dim)) {
+            return null;
+        }
+        $key = $this->parseIdentifier($field->dim);
+        $warning = $field->dim instanceof Node\Scalar\Int_
+            ? '"Undefined array key " ZEND_LONG_FMT, static_cast<php::Int>(' . $key . ')'
+            : '"Undefined array key \"%s\"", (' . $key . ').data()';
+        return 'typephp_detail::consumeValue([](const zval *slot) { '
+            . 'if (UNEXPECTED(slot == php::undef())) { zend_error(E_WARNING, ' . $warning . '); '
+            . 'php::throwErrorIfOccurred(); return ' . ($nullTest ? 'true' : 'php::Var(nullptr)') . '; } '
+            . 'return ' . ($nullTest ? 'Z_TYPE_P(slot) == IS_NULL' : 'php::copyValue(*slot)') . '; }, ' . $args . ')';
+    }
 
     protected function parseValueSelection(NodeAbstract $expr, Expr $left, Expr $right, string $op): string
     {
@@ -644,36 +994,37 @@ trait SelectionExpressionTrait
                 return $this->parseCoalesceSelection($expr, $type);
             }
         }
-        $nativeArrayAccessLeft = $left instanceof Expr\ArrayDimFetch
-            && $this->isNativeObjectClass($this->detectClassOfExpr($left->var));
-        // Native ArrayAccess coalesce must let the presence helper evaluate
-        // offsetExists() before offsetGet(), with receiver/key evaluated once.
-        $leftExpr = $nativeArrayAccessLeft ? '' : $this->parseIdentifier($left);
-        if ($this->isVarExpr($left)) {
-            $this->checkVarMustExist($left, $leftExpr);
-        }
-
         $leftType = $this->detectTypeOfExpr($left);
         $propertyArray = $this->getTypedArrayPropertyReadDefinition($left);
-        if ($propertyArray !== null) {
-            $temporary = $this->addTmpVar($propertyArray['type']);
-            $this->materializeStatementTemporary($temporary, $leftExpr);
-            $leftExpr = $temporary;
-        }
         $simpleShorthand = $op === self::OP_NOT_EMPTY
             && ($this->isVarExpr($left) || $propertyArray !== null)
             && $leftType !== Type::REF;
         if ($simpleShorthand) {
+            $leftExpr = $this->parseIdentifier($left);
+            if ($propertyArray !== null) {
+                $temporary = $this->addTmpVar($propertyArray['type']);
+                $this->materializeStatementTemporary($temporary, $leftExpr);
+                $leftExpr = $temporary;
+            } else {
+                $this->checkVarMustExist($left, $leftExpr);
+            }
             // A local variable is already a stable value. Avoid routing it
             // through the generic operation-chain walker, which otherwise
             // copies the value into a Variant result before testing it.
             $condExpr = $this->convertConditionExpr($left, $leftExpr);
+        } elseif ($op === self::OP_NOT_EMPTY && $left instanceof Expr\ArrayDimFetch
+            && ($args = $this->mixedDimensionReadArguments($left)) !== null) {
+            // Shorthand ?: reads the offset once. A presence probe would call
+            // ArrayAccess::offsetExists() instead of offsetGet().
+            $leftExpr = $this->addTmpVar(Type::VAR);
+            $read = $this->selectionOffsetRead($left, $args, false) ?? $this->parseExprAsValue($left);
+            $this->materializeStatementTemporary($leftExpr, $read);
+            $condExpr = $this->convertBoolExpr($leftExpr, Type::VAR);
         } else {
+            // The presence check already evaluates the receiver and keys.
+            // Lower the value separately only for a direct slot without a result.
             $condExpr = $this->parseChainedExpr($left, $op, true);
-            $chainOpResult = $left->getAttribute('chainOpResult');
-            if ($chainOpResult) {
-                $leftExpr = $chainOpResult;
-            }
+            $leftExpr = $left->getAttribute('chainOpResult') ?? $this->parseIdentifier($left);
             if ($op === self::OP_NOT_EMPTY
                 && in_array($leftType, [Type::BIGINT, Type::BIGFLOAT, Type::DECIMAL], true)) {
                 $condExpr = '((' . $condExpr . '), ' . $this->convertBoolExpr($leftExpr, $leftType) . ')';
@@ -734,14 +1085,14 @@ trait SelectionExpressionTrait
 
     protected function parseNativeValueSelection(Expr $left, Expr $right, string $nativeClass): string
     {
-        $pointerType = $this->getNativeObjectPointerType($nativeClass);
+        $pointerType = $this->getNativeStorageType($nativeClass);
         [$leftValue, $leftBefore, $leftAfter] = $this->parseExprWithCapturedStmts($left);
         [$rightValue, $rightBefore, $rightAfter] = $this->parseExprWithCapturedStmts($right);
         if ($this->isNull($left)) {
-            $leftValue = 'nullptr';
+            $leftValue = $this->nativeNull($nativeClass);
         }
         if ($this->isNull($right)) {
-            $rightValue = 'nullptr';
+            $rightValue = $this->nativeNull($nativeClass);
         }
 
         $leftTmp = $this->genTmpVarName();
@@ -753,7 +1104,7 @@ trait SelectionExpressionTrait
         $code .= $this->formatCapturedStmtLines($leftBefore);
         $code .= $this->getIndent() . $leftTmp . ' = ' . $leftValue . ';' . PHP_EOL;
         $code .= $this->formatCapturedStmtLines($leftAfter);
-        $code .= $this->getIndent() . 'if (' . $leftTmp . ' != nullptr) {' . PHP_EOL;
+        $code .= $this->getIndent() . 'if (' . $leftTmp . ' != ' . $this->nativeNull($nativeClass) . ') {' . PHP_EOL;
         $this->indentLevel++;
         $code .= $this->getIndent() . 'return ' . $leftTmp . ';' . PHP_EOL;
         $this->indentLevel--;

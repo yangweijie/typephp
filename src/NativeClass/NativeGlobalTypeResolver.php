@@ -18,6 +18,9 @@ final class NativeGlobalConstantVisitState
 {
     /** @var array<string, true> */
     public array $keys = [];
+
+    /** @var null|\Closure(string, int, string): bool */
+    public ?\Closure $canAccess = null;
 }
 
 /**
@@ -190,6 +193,13 @@ final class NativeGlobalTypeResolver
         return is_string($value) ? $value : null;
     }
 
+    public function stubConstant(Node\Expr $expression, string $scopeClass, \Closure $canAccess): mixed
+    {
+        $visiting = new NativeGlobalConstantVisitState();
+        $visiting->canAccess = $canAccess;
+        return $this->evaluateConstantExpression($expression, $scopeClass, $visiting, 0);
+    }
+
     private function evaluateConstantExpression(
         NodeAbstract $expression,
         string $scopeClass,
@@ -255,6 +265,12 @@ final class NativeGlobalTypeResolver
                     $definition = $this->classDefinitions[$classKey];
                     if ($definition->hasConstant($constant)) {
                         $constantDefinition = $definition->getConstant($constant);
+                        $owner = $definition->getNamespacedName(false);
+                        if ($visiting->canAccess !== null
+                            && !($visiting->canAccess)($owner, $constantDefinition->flags, $scopeClass)
+                        ) {
+                            throw new \RuntimeException("Constant {$owner}::{$constant} is not accessible");
+                        }
                         if (!$constantDefinition->valueExpr instanceof Node\Expr) {
                             throw new \RuntimeException('Class constant has no static expression');
                         }
@@ -266,7 +282,7 @@ final class NativeGlobalTypeResolver
                         try {
                             return $this->evaluateConstantExpression(
                                 $constantDefinition->valueExpr,
-                                $definition->getNamespacedName(false),
+                                $owner,
                                 $visiting,
                                 $depth + 1,
                             );

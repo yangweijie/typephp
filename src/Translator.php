@@ -19,12 +19,12 @@ use PhpParser\Node\Expr;
 use PhpParser\NodeAbstract;
 use PhpParser\NodeTraverser;
 use PhpParser\NodeVisitor\CloningVisitor;
-use PhpParser\NodeVisitor\NameResolver;
+use TypePhp\Syntax\NameResolver;
 use TypePhp\Transform\KeywordMethodNameNormalizer;
 use TypePhp\Analysis\CompilationStatistics;
 use TypePhp\Analysis\LocalClosureAnalyzer;
-use TypePhp\Analysis\NativeObjectStackPromotionAnalyzer;
 use TypePhp\Analysis\SsaBuilder;
+use TypePhp\Optimizer\IntegerRecursion;
 use TypePhp\Backend\CompilerFactory;
 use TypePhp\Build\CompileOptions;
 use TypePhp\Build\CompilerRuntime;
@@ -99,7 +99,7 @@ class Translator extends Preprocessor
     use ResourceCompilationTrait;
     use ClassConstantValueTrait;
 
-    public const string VERSION = '0.11.0';
+    public const string VERSION = '0.12.0';
     public const string APP_NAME = 'TypePHP Compiler (AOT)';
     protected bool $hasExplicitOutput = false;
 
@@ -460,6 +460,7 @@ class Translator extends Preprocessor
             ['--no-literal-strings', 'Disable literal string optimization'],
             ['--php-version <ver>', 'Accepted PHP language version (8.4-8.5, default: 8.5)'],
             ['--proxy <url>', 'Proxy URL used for network transfers'],
+            ['--tree-shaking', 'Prune unreachable PHP files (bin with embed only, off by default)'],
             ['--no-progress', 'Print one compilation line per file instead of a progress bar'],
             ['--no-console', 'Hide the console window (Windows GUI applications only)'],
             ['--sanitize <type>', 'Enable a sanitizer such as address or undefined'],
@@ -1093,7 +1094,7 @@ class Translator extends Preprocessor
                 continue;
             }
             $cppType = isset($this->nativeGlobalObjects[$name])
-                ? $this->getNativeObjectPointerType($this->nativeGlobalObjects[$name])
+                ? $this->getNativeStorageType($this->nativeGlobalObjects[$name])
                 : Type::VAR;
             $lines[] = 'extern THREAD_LOCAL ' . $cppType . ' ' . $this->escapeGlobalVar($name) . ';';
         }
@@ -1337,7 +1338,7 @@ class Translator extends Preprocessor
         // genExtension() is also a public code-generation entry used directly
         // by tooling and tests, outside SourcePipelineTrait::convert(). Keep the
         // whole-program property-default invariant local to the consumer too.
-        $this->finalizeRequestArrayDefaultMetadata();
+        $this->finalizeRuntimePropertyDefaults();
         $this->genClassCeList();
         // Clean incremental metadata is restored in source-path order, while a
         // full conversion discovers globals in dependency order. Definitions,
@@ -1354,7 +1355,7 @@ class Translator extends Preprocessor
         $nativeStatics = $this->nativeStaticProperties($this->getNativeObjectClassesInDeclarationOrder());
         $staticContainers = array_filter(
             $nativeStatics,
-            fn (PropertyDef $property): bool => $this->isNativeObjectClass($property->stdContainer['class'] ?? ''),
+            fn (PropertyDef $property): bool => $this->isNativePointerClass($property->stdContainer['class'] ?? ''),
         );
         if ($staticContainers !== []) {
             $code .= '#include <typephp_native_static.h>' . PHP_EOL;
@@ -1393,6 +1394,19 @@ class Translator extends Preprocessor
             $code .= '}' . PHP_EOL;
         }
 
+        $threadSymbols = [];
+        if ($this->usesThreads) {
+            foreach ($this->threadEntries as $entries) {
+                foreach ($entries as $symbol) {
+                    if (isset($threadSymbols[$symbol]) || $this->hasFunction($symbol)) {
+                        throw new \RuntimeException('Conflicting thread entry: ' . $symbol);
+                    }
+                    $threadSymbols[$symbol] = $symbol;
+                }
+            }
+            sort($threadSymbols, SORT_STRING);
+            $code .= $this->threadDeclarations($threadSymbols);
+        }
         $projectNamespace = $this->getProjectNamespace();
         foreach ($importLibraries as $library) {
             $code .= 'extern "C" TYPEPHP_SYMBOL_IMPORT zend_result typephp_' . $library
@@ -1405,7 +1419,7 @@ class Translator extends Preprocessor
         $code .= "// global vars \n";
         foreach ($extensionGlobalVars as $name => $type) {
             $cppType = isset($this->nativeGlobalObjects[$name])
-                ? $this->getNativeObjectPointerType($this->nativeGlobalObjects[$name])
+                ? $this->getNativeStorageType($this->nativeGlobalObjects[$name])
                 : Type::VAR;
             $code .= 'THREAD_LOCAL ' . $cppType . ' ' . $this->escapeGlobalVar($name)
                 . (isset($this->nativeGlobalObjects[$name]) ? ' = nullptr' : '') . ';' . PHP_EOL;
@@ -1453,13 +1467,13 @@ class Translator extends Preprocessor
         // entry. Request storage owns ordinary PHPX values and scalar defaults.
         foreach ($nativeStatics as $symbol => $property) {
             if (!isset($staticContainers[$symbol])) {
-                $code .= $this->getIndent() . $this->nativeStaticPropertyType($property) . ' ' . $symbol . '{};' . PHP_EOL;
+                $code .= $this->getIndent() . $this->getNativeObjectPropertyType($property) . ' ' . $symbol . '{};' . PHP_EOL;
             }
         }
         $code .= '};' . PHP_EOL;
         $code .= 'static THREAD_LOCAL php_request_cache_storage *php_request_cache = nullptr;' . PHP_EOL;
         foreach ($nativeStatics as $symbol => $property) {
-            $type = $this->nativeStaticPropertyType($property);
+            $type = $this->getNativeObjectPropertyType($property);
             $slot = 'php_request_cache->' . $symbol;
             if (isset($staticContainers[$symbol])) {
                 $code .= 'static THREAD_LOCAL php::NativeStaticContainer<' . $type . '> ' . $symbol . ';' . PHP_EOL;
@@ -1652,6 +1666,14 @@ CODE;
         }
 
         $projectFunctions = '';
+        if ($threadSymbols !== []) {
+            $code .= "ZEND_BEGIN_ARG_INFO_EX(arginfo_typephp_thread, 0, 0, 0)\n"
+                . "    ZEND_ARG_VARIADIC_INFO(0, slots)\nZEND_END_ARG_INFO()\n";
+            foreach ($threadSymbols as $symbol) {
+                $projectFunctions .= '    ZEND_RAW_FENTRY("' . $symbol . '", ZEND_FN(' . $symbol
+                    . '), arginfo_typephp_thread, ZEND_ACC_STRICT_TYPES, NULL, NULL)' . PHP_EOL;
+            }
+        }
         foreach ($this->symbols->functions() as $functionDef) {
             if ($functionDef->attributeFactory) {
                 continue;
@@ -1692,6 +1714,9 @@ CODE;
         // minit begin
         $releaseAstConstantFns = array_unique($this->releaseAstConstantFns);
         $code .= 'PHP_MINIT_FUNCTION(' . $this->getModuleName() . ') {' . PHP_EOL;
+        if ($this->usesThreads) {
+            $code .= 'if (!typephp_thread::startup()) { return FAILURE; }' . PHP_EOL;
+        }
         if ($releaseAstConstantFns !== [] && $this->isBuildModeExt()) {
             // Lifecycle contract for persistent AST class constants: Zend's
             // internal-class teardown (destroy_zend_class) only tolerates them
@@ -1721,6 +1746,13 @@ CODE;
         $code .= $this->getIndent() . 'return FAILURE;' . PHP_EOL;
         $code .= '}' . PHP_EOL;
         if (!$this->isWasiTarget() && !$this->isNanoMode()) {
+            $code .= 'if (typephp_register_buffer_class() != SUCCESS) {' . PHP_EOL;
+            $code .= $this->getIndent() . 'typephp_uninstall_reflection_attribute_handlers();' . PHP_EOL;
+            if ($traitMetadata['registration'] !== '') {
+                $code .= $this->getIndent() . 'typephp_unregister_trait_metadata(module_number);' . PHP_EOL;
+            }
+            $code .= $this->getIndent() . 'return FAILURE;' . PHP_EOL;
+            $code .= '}' . PHP_EOL;
             $code .= 'typephp_register_fiber_generator_class();' . PHP_EOL;
         }
         if ($this->isSapiBuild()) {
@@ -1736,7 +1768,8 @@ CODE;
         // SUCCESS. So from the first class registration to the end of MINIT
         // no step may return FAILURE; every fallible step stays above. This
         // is enforced at generation time.
-        $registrationCode = $this->genClassPropertyInit() . PHP_EOL;
+        $hasCallbackProperties = false;
+        $registrationCode = $this->genClassPropertyInit($hasCallbackProperties) . PHP_EOL;
         $registrationCode .= '// register symbols' . PHP_EOL;
         foreach ($this->registerSymbols as $registerSymbolFn) {
             $registrationCode .= $registerSymbolFn . '(module_number);' . PHP_EOL;
@@ -1782,9 +1815,13 @@ CODE;
         $code .= '}' . PHP_EOL;
         if (!$this->isWasiTarget() && !$this->isNanoMode()) {
             $code .= 'typephp_unregister_fiber_generator_class();' . PHP_EOL;
+            $code .= 'typephp_unregister_buffer_class();' . PHP_EOL;
         }
         if ($traitMetadata['registration'] !== '') {
             $code .= 'typephp_unregister_trait_metadata(module_number);' . PHP_EOL;
+        }
+        if ($hasCallbackProperties) {
+            $code .= 'typephp_unregister_callback_properties(module_number);' . PHP_EOL;
         }
         $code .= 'typephp_uninstall_reflection_attribute_handlers();' . PHP_EOL;
         if ($this->isSapiBuild()) {
@@ -1830,7 +1867,7 @@ CODE;
 
         foreach ($nativeStatics as $symbol => $property) {
             $slot = 'php_request_cache->' . $symbol;
-            if ($property->type === Type::OBJECT && $this->isNativeObjectClass($property->class)) {
+            if ($property->type === Type::OBJECT && $this->isNativePointerClass($property->class)) {
                 $code .= 'php::nativeGcRegisterRequestRoot(&' . $slot . ');' . PHP_EOL;
             } elseif ($property->stdContainer !== null) {
                 $initial = $this->getStdContainerDefaultValueExpr($property->stdContainer['type']);
@@ -1854,7 +1891,7 @@ CODE;
             // "Accessing static trait property" deprecation when the value is read
             // through `self::` from a consuming class. Skip traits here; the
             // consuming classes still initialise their own (flattened) copies.
-            if ($classDef->trait || $classDef->nativeObject) {
+            if ($classDef->trait || $classDef->isNative()) {
                 continue;
             }
             foreach ($classDef->properties as $property) {
@@ -2067,9 +2104,16 @@ CODE;
             $code .= '}' . PHP_EOL;
         }
 
-        // Only declared dependencies and required language runtimes belong
-        // in the Zend module table. General inference is specific to php-builder.
+        // MINIT must resolve internal bases before registering derived classes.
+        // Request-time uses of other internal symbols remain php-builder only.
         $extensionDependencies = $this->getExtensionDependencies();
+        $seen = [];
+        foreach ($extensionDependencies as $dependency) {
+            $seen[strtolower($dependency)] = true;
+        }
+        foreach ($this->classCeList as $ce) {
+            $this->appendExtensionDependency($extensionDependencies, $seen, $this->classCeInfo[$ce]['extension'] ?? null);
+        }
         if ($extensionDependencies === []) {
             $moduleHeader = '    STANDARD_MODULE_HEADER,';
         } else {
@@ -2317,6 +2361,301 @@ CODE;
         return hash('sha256', $this->buildCompileFileCommand($sourceFile, $objectFile) . "\0" . serialize($abi));
     }
 
+    /**
+     * Project-provided native sources (project.yml `sources:` C/C++ files) are
+     * immutable build inputs like the PHP sources, so they can share the object
+     * cache. Their dependency list comes from the compiler's own dependency
+     * report, which resolves macros and unusual include directives the source
+     * text alone cannot.
+     */
+    private function isExternalNativeSource(string $sourceFile): bool
+    {
+        if (!$this->isNativeSourceFile($sourceFile)) {
+            return false;
+        }
+        // Objective-C and assembly use module imports and assembler include
+        // directives the compiler dependency report does not cover the same
+        // way; leave those uncached rather than risk a stale object.
+        if (!in_array(strtolower(pathinfo($sourceFile, PATHINFO_EXTENSION)), ['c', 'cc', 'cpp', 'cxx'], true)) {
+            return false;
+        }
+        return !$this->isPhpxMiscFile($sourceFile)
+            && !isset($this->nanoRuntimeSources[$sourceFile])
+            && ($this->hasNativeStubIncludes
+                || (!$this->isGeneratedProjectSource($sourceFile) && !$this->isProjectRuntimeEntryFile($sourceFile)));
+    }
+
+    private function getExternalDependencyFile(string $objectFile): string
+    {
+        return $objectFile . '.typephp-deps';
+    }
+
+    /** @return array{key: string, deps: list<string>}|null */
+    private function readExternalObjectCacheMetadata(string $objectFile): ?array
+    {
+        $metadataFile = $this->getMiscObjectCacheMetadataFile($objectFile);
+        if (!is_file($metadataFile)) {
+            return null;
+        }
+        $contents = @file_get_contents($metadataFile);
+        if (!is_string($contents)) {
+            return null;
+        }
+        try {
+            $metadata = json_decode($contents, true, flags: JSON_THROW_ON_ERROR);
+        } catch (\JsonException) {
+            return null;
+        }
+        if (!is_array($metadata)
+            || ($metadata['version'] ?? null) !== 3
+            || !is_string($metadata['key'] ?? null)
+            || !is_array($metadata['deps'] ?? null)) {
+            return null;
+        }
+        $deps = [];
+        foreach ($metadata['deps'] as $dep) {
+            if (!is_string($dep) || $dep === '') {
+                return null;
+            }
+            $deps[] = $dep;
+        }
+        return ['key' => $metadata['key'], 'deps' => $deps];
+    }
+
+    private function hasExternalObjectFileCache(string $sourceFile, string $objectFile, ?string $fingerprint): bool
+    {
+        if ($fingerprint === null
+            || $this->climate->arguments->defined('force')
+            || $this->enableProfiler
+            || !is_file($sourceFile)
+            || !is_file($objectFile)) {
+            return false;
+        }
+        $metadata = $this->readExternalObjectCacheMetadata($objectFile);
+        if ($metadata === null) {
+            return false;
+        }
+        $key = $this->computeExternalObjectCacheKey($sourceFile, $objectFile, $metadata['deps'], $fingerprint);
+        return $key !== null && $metadata['key'] === $key;
+    }
+
+    /** @param list<string> $dependencies */
+    private function computeExternalObjectCacheKey(
+        string $sourceFile,
+        string $objectFile,
+        array $dependencies,
+        string $fingerprint,
+    ): ?string {
+        $context = hash_init('sha256');
+        hash_update($context, $this->getMiscObjectCacheKey($sourceFile, $objectFile));
+        hash_update($context, "\0external-deps-v3\0" . $fingerprint);
+        foreach ($dependencies as $input) {
+            $real = realpath($input);
+            if ($real === false || !is_file($real)) {
+                return null;
+            }
+            $digest = @hash_file('sha256', $real);
+            if ($digest === false) {
+                return null;
+            }
+            hash_update($context, $input . "\0" . $real . "\0" . $digest . "\0");
+        }
+        return hash_final($context);
+    }
+
+    /**
+     * A depfile describes only files the previous compilation opened. It
+     * cannot account for a new earlier include candidate or __has_include.
+     * Ask the same compiler, with the same flags, before accepting a hit.
+     * Stream through a temporary file so large headers stay out of PHP memory.
+     */
+    private function computeExternalInputFingerprint(string $sourceFile): ?string
+    {
+        if ($this->enableProfiler || !$this->getCompilerBackend()->supportsSourceDependencies()) {
+            return null;
+        }
+        clearstatcache(true);
+        $sourceHash = @hash_file('sha256', $sourceFile);
+        if ($sourceHash === false) {
+            return null;
+        }
+        $language = $this->getLanguageFromExtension($sourceFile);
+        $options = $this->getSourceCompileCommandOptions($sourceFile, $language)
+            ->with('preprocess_only', true);
+        $output = @tempnam(sys_get_temp_dir(), 'tpc-pp-');
+        if ($output === false) {
+            return null;
+        }
+        try {
+            $result = $this->getNativeBuilder()->compile($sourceFile, $output, $options, $language, true);
+            if ($result['status'] !== 0 || !is_file($output) || !@filesize($output)) {
+                return null;
+            }
+            $digest = @hash_file('sha256', $output);
+            return $digest === false ? null : $sourceHash . $digest;
+        } finally {
+            @unlink($output);
+        }
+    }
+
+    private function removeExternalDependencyFile(string $objectFile): void
+    {
+        $file = $this->getExternalDependencyFile($objectFile);
+        if (is_file($file)) {
+            @unlink($file);
+        }
+    }
+
+    /** @return list<string>|null */
+    private function parseExternalDependencyReport(string $reportFile): ?array
+    {
+        if (!is_file($reportFile)) {
+            return null;
+        }
+        $contents = @file_get_contents($reportFile);
+        if (!is_string($contents) || trim($contents) === '') {
+            return null;
+        }
+        if (str_starts_with(ltrim($contents, "\xEF\xBB\xBF \t\r\n"), '{')) {
+            return $this->parseMsvcSourceDependencies($contents);
+        }
+        return $this->parseGccDependencyFile($contents);
+    }
+
+    /** @return list<string>|null */
+    private function parseMsvcSourceDependencies(string $contents): ?array
+    {
+        if (str_starts_with($contents, "\xEF\xBB\xBF")) {
+            $contents = substr($contents, 3);
+        }
+        try {
+            $payload = json_decode($contents, true, flags: JSON_THROW_ON_ERROR);
+        } catch (\JsonException) {
+            return null;
+        }
+        if (!is_array($payload) || !is_array($payload['Data'] ?? null)) {
+            return null;
+        }
+        $data = $payload['Data'];
+        $entries = [];
+        if (is_array($data['Includes'] ?? null)) {
+            $entries[] = $data;
+        }
+        if (is_array($data['SourceLevel'] ?? null)) {
+            foreach ($data['SourceLevel'] as $level) {
+                if (!is_array($level)) {
+                    return null;
+                }
+                $entries[] = $level;
+            }
+        }
+        if ($entries === []) {
+            return null;
+        }
+        $deps = [];
+        foreach ($entries as $entry) {
+            // Module and header-unit imports need separate artifact tracking;
+            // skip caching rather than guess which artifacts contributed.
+            if (!empty($entry['ImportedModules']) || !empty($entry['ImportedHeaderUnits'])) {
+                return null;
+            }
+            $includes = $entry['Includes'] ?? null;
+            if (!is_array($includes)) {
+                return null;
+            }
+            foreach ($includes as $include) {
+                if (!is_string($include) || $include === '') {
+                    return null;
+                }
+                $deps[] = $include;
+            }
+            if (is_string($entry['PCH'] ?? null) && $entry['PCH'] !== '') {
+                $deps[] = $entry['PCH'];
+            }
+        }
+        return $deps;
+    }
+
+    /** @return list<string>|null */
+    private function parseGccDependencyFile(string $contents): ?array
+    {
+        // Join make-style continuation lines, then split the target from its
+        // prerequisites at the first colon followed by whitespace.
+        $normalized = str_replace(["\\\r\n", "\\\n"], ' ', $contents);
+        if (preg_match('/^\s*(.+?):(?:\s+|$)(.*)$/s', $normalized, $match) !== 1) {
+            return null;
+        }
+        $deps = [];
+        $current = '';
+        $length = strlen($match[2]);
+        for ($i = 0; $i < $length; ++$i) {
+            $char = $match[2][$i];
+            if ($char === '\\' && $i + 1 < $length) {
+                $next = $match[2][$i + 1];
+                if ($next === ' ' || $next === "\t" || $next === '#' || $next === '\\') {
+                    $current .= $next;
+                    ++$i;
+                    continue;
+                }
+            }
+            if ($char === '$' && $i + 1 < $length && $match[2][$i + 1] === '$') {
+                $current .= '$';
+                ++$i;
+                continue;
+            }
+            if (ctype_space($char)) {
+                if ($current !== '') {
+                    $deps[] = $current;
+                    $current = '';
+                }
+                continue;
+            }
+            $current .= $char;
+        }
+        if ($current !== '') {
+            $deps[] = $current;
+        }
+        return $deps === [] ? null : $deps;
+    }
+
+    private function finalizeExternalObjectCache(
+        string $sourceFile,
+        string $objectFile,
+        ?string $inputFingerprint,
+    ): void {
+        $this->invalidateMiscObjectCache($objectFile);
+        try {
+            if ($inputFingerprint === null) {
+                return;
+            }
+            $report = $this->parseExternalDependencyReport($this->getExternalDependencyFile($objectFile));
+            if ($report === null) {
+                return;
+            }
+            // Keep logical paths in metadata so retargeted symlinks are
+            // resolved afresh even if the old target is still present.
+            $dependencies = array_values(array_unique([$sourceFile, ...$report]));
+            sort($dependencies, SORT_STRING);
+            // Bind metadata to the pre-compile snapshot, including on a
+            // cold build or when this compilation discovered new headers.
+            $key = $this->computeExternalObjectCacheKey($sourceFile, $objectFile, $dependencies, $inputFingerprint);
+            if ($key === null || $this->computeExternalInputFingerprint($sourceFile) !== $inputFingerprint) {
+                return;
+            }
+            $metadataFile = $this->getMiscObjectCacheMetadataFile($objectFile);
+            $payload = json_encode([
+                'version' => 3,
+                'key' => $key,
+                'deps' => $dependencies,
+            ], JSON_UNESCAPED_SLASHES | JSON_THROW_ON_ERROR);
+            if (file_put_contents($metadataFile, $payload . PHP_EOL) === false) {
+                throw new \RuntimeException('Cannot write external object cache metadata: ' . $metadataFile);
+            }
+        } finally {
+            $this->removeExternalDependencyFile($objectFile);
+        }
+    }
+
     protected function getGeneratedObjectCacheKey(string $sourceFile, string $objectFile): string
     {
         $context = hash_init('sha256');
@@ -2334,14 +2673,26 @@ CODE;
     }
     private bool $memoizeGeneratedCompileInputs = false;
     private ?int $generatedSdkHeaderMtime = null;
+    private string|false|null $generatedIncludeRoot = null;
 
-    /** @var array<string, array{digest: string, headers: array}> */
+    /** @var array<string, array{digest: string, headers: array, resolvedHeaders: ?array}> */
     private array $generatedCompileInputCache = [];
 
     /** @param array<string, true> $visited */
-    private function hashGeneratedCompileInput(\HashContext $context, string $file, array &$visited): void
-    {
-        $real = realpath($file);
+    private function hashGeneratedCompileInput(
+        \HashContext $context,
+        string $file,
+        array &$visited,
+        bool $resolved = false,
+    ): void {
+        // $resolved paths are already normalized by realpath() when collected
+        // into resolvedHeaders, so they can key the visited set directly. Most
+        // calls revisit shared headers; short-circuiting here avoids a
+        // realpath() + stat() per edge (tens of thousands per build).
+        if ($resolved && isset($visited[$file])) {
+            return;
+        }
+        $real = $resolved ? $file : realpath($file);
         // Generated files can be replaced atomically while a parallel build is
         // finishing. realpath() may therefore succeed immediately before the
         // old directory entry disappears. Treat that race like a cache miss:
@@ -2351,32 +2702,52 @@ CODE;
             return;
         }
         $visited[$real] = true;
-        $input = $this->memoizeGeneratedCompileInputs ? ($this->generatedCompileInputCache[$real] ?? null) : null;
+        $memoize = $this->memoizeGeneratedCompileInputs;
+        $input = $memoize ? ($this->generatedCompileInputCache[$real] ?? null) : null;
         if ($input === null) {
             $contents = @file_get_contents($real);
             if (!is_string($contents)) {
                 return;
             }
             preg_match_all('/^\s*#\s*include\s*[<\"]([^>\"]+)[>\"]/m', $contents, $matches);
-            $input = ['digest' => hash('sha256', $contents), 'headers' => $matches[1] ?? []];
-            if ($this->memoizeGeneratedCompileInputs) {
+            $input = ['digest' => hash('sha256', $contents), 'headers' => $matches[1] ?? [], 'resolvedHeaders' => null];
+            if ($memoize) {
                 $this->generatedCompileInputCache[$real] = $input;
             }
         }
         hash_update($context, 'digest-v2' . "\0" . str_replace('\\', '/', $real) . "\0" . $input['digest'] . "\0");
-        $includeRoot = realpath($this->getIncludeDir());
+
+        if ($memoize && $this->generatedIncludeRoot !== null) {
+            $includeRoot = $this->generatedIncludeRoot;
+        } else {
+            $includeRoot = realpath($this->getIncludeDir());
+            if ($memoize) {
+                $this->generatedIncludeRoot = $includeRoot;
+            }
+        }
         if ($includeRoot === false) {
             return;
         }
-        foreach ($input['headers'] as $header) {
-            $candidate = $includeRoot . DIRECTORY_SEPARATOR . str_replace('/', DIRECTORY_SEPARATOR, $header);
-            $resolved = realpath($candidate);
-            if ($resolved === false
-                || ($resolved !== $includeRoot
-                    && !str_starts_with($resolved, $includeRoot . DIRECTORY_SEPARATOR))) {
-                continue;
+
+        if ($input['resolvedHeaders'] === null) {
+            $resolvedHeaders = [];
+            foreach ($input['headers'] as $header) {
+                $candidate = $includeRoot . DIRECTORY_SEPARATOR . str_replace('/', DIRECTORY_SEPARATOR, $header);
+                $resolvedHeader = realpath($candidate);
+                if ($resolvedHeader === false
+                    || ($resolvedHeader !== $includeRoot
+                        && !str_starts_with($resolvedHeader, $includeRoot . DIRECTORY_SEPARATOR))) {
+                    continue;
+                }
+                $resolvedHeaders[] = $resolvedHeader;
             }
-            $this->hashGeneratedCompileInput($context, $resolved, $visited);
+            $input['resolvedHeaders'] = $resolvedHeaders;
+            if ($memoize) {
+                $this->generatedCompileInputCache[$real] = $input;
+            }
+        }
+        foreach ($input['resolvedHeaders'] as $headerPath) {
+            $this->hashGeneratedCompileInput($context, $headerPath, $visited, true);
         }
     }
 
@@ -2535,7 +2906,9 @@ CODE;
      *     options: CompileOptions,
      *     cacheable_misc: bool,
      *     nano_runtime: bool,
-     *     generated_project: bool
+     *     generated_project: bool,
+     *     external_source: bool,
+     *     input_fingerprint: ?string
      * }|null
      */
     private function prepareCompileFileTask(
@@ -2546,8 +2919,13 @@ CODE;
         $isCacheableMiscFile = $this->isPhpxMiscFile($cppFile)
             && !$this->isProjectRuntimeEntryFile($cppFile);
         $isNanoRuntimeSource = isset($this->nanoRuntimeSources[$cppFile]);
-        $isGeneratedProjectSource = $this->isGeneratedProjectSource($cppFile)
-            || $this->isProjectRuntimeEntryFile($cppFile);
+        // The generated-header hash cannot see transitive CxxInclude dependencies.
+        $isGeneratedProjectSource = !$this->hasNativeStubIncludes
+            && ($this->isGeneratedProjectSource($cppFile) || $this->isProjectRuntimeEntryFile($cppFile));
+        $isExternalSource = !$isCacheableMiscFile
+            && !$isNanoRuntimeSource
+            && !$isGeneratedProjectSource
+            && $this->isExternalNativeSource($cppFile);
         if ($isCacheableMiscFile && $this->hasMiscObjectFileCache($cppFile)) {
             if (!$parallel) {
                 $this->climate->darkGray('[cache] skip: ' . $cppFile);
@@ -2560,9 +2938,16 @@ CODE;
         if ($isGeneratedProjectSource && $this->hasGeneratedObjectFileCache($cppFile, $objectFile)) {
             return null;
         }
+        $externalInputFingerprint = $isExternalSource ? $this->computeExternalInputFingerprint($cppFile) : null;
+        if ($isExternalSource && $this->hasExternalObjectFileCache($cppFile, $objectFile, $externalInputFingerprint)) {
+            return null;
+        }
 
-        if ($isCacheableMiscFile || $isGeneratedProjectSource) {
+        if ($isCacheableMiscFile || $isGeneratedProjectSource || $isExternalSource) {
             $this->invalidateMiscObjectCache($objectFile);
+        }
+        if ($isExternalSource) {
+            $this->removeExternalDependencyFile($objectFile);
         }
 
         $language = $this->getLanguageFromExtension($cppFile);
@@ -2572,14 +2957,23 @@ CODE;
             'cacheable_misc' => $isCacheableMiscFile,
             'nano_runtime' => $isNanoRuntimeSource,
             'generated_project' => $isGeneratedProjectSource,
+            'external_source' => $isExternalSource,
+            'input_fingerprint' => $externalInputFingerprint,
         ];
     }
 
-    /** @param array{cacheable_misc: bool, nano_runtime: bool, generated_project: bool} $task */
+    /** @param array{language: ?string, options: CompileOptions, cacheable_misc: bool, nano_runtime: bool, generated_project: bool, external_source: bool, input_fingerprint: ?string} $task */
     private function finalizeCompileFileTask(string $cppFile, string $objectFile, array $task): void
     {
         if ($task['cacheable_misc'] || $task['nano_runtime']) {
             $this->writeMiscObjectCacheMetadata($cppFile, $objectFile);
+        }
+        if ($task['external_source']) {
+            $this->finalizeExternalObjectCache(
+                $cppFile,
+                $objectFile,
+                $task['input_fingerprint'],
+            );
         }
         if ($task['generated_project']) {
             $this->writeGeneratedObjectCacheMetadata($cppFile, $objectFile);
@@ -2617,11 +3011,24 @@ CODE;
             default => $this->getNativeCompileCommandOptions($language),
         };
         if (($this->isGeneratedProjectSource($sourceFile)
-                || isset($this->nanoRuntimeSources[$sourceFile]))
+                || isset($this->nanoRuntimeSources[$sourceFile])
+                || $this->isExternalNativeSource($sourceFile))
             && isset($options['forced_include'])) {
+            // Generated translation units include their declaration headers
+            // themselves. Project-provided native sources include <phpx.h> and
+            // the Windows SDK headers in their own order; forcing the library
+            // declaration header before them breaks that order (for example
+            // UIAutomationClient.h loses the `interface` macro).
             $values = $options->toArray();
             unset($values['forced_include']);
-            return new CompileOptions($values);
+            $options = new CompileOptions($values);
+        }
+        if ($this->isExternalNativeSource($sourceFile)
+            && $this->getCompilerBackend()->supportsSourceDependencies()) {
+            $options = $options->with(
+                'dependency_file',
+                $this->getExternalDependencyFile($this->getObjectFile($sourceFile)),
+            );
         }
         return $options;
     }
@@ -2822,12 +3229,14 @@ CODE;
         $this->memoizeGeneratedCompileInputs = true;
         $this->generatedCompileInputCache = [];
         $this->generatedSdkHeaderMtime = null;
+        $this->generatedIncludeRoot = null;
         try {
             return $this->compileSourceFileUncached($sourceFiles);
         } finally {
             $this->memoizeGeneratedCompileInputs = false;
             $this->generatedCompileInputCache = [];
             $this->generatedSdkHeaderMtime = null;
+            $this->generatedIncludeRoot = null;
         }
     }
 
@@ -2872,7 +3281,7 @@ CODE;
             throw new \Exception('Compilation failed for: ' . implode(', ', $failedFiles));
         }
 
-        $this->climate->green("Successfully compiled {$totalFiles} files");
+        $this->climate->green("Successfully prepared {$totalFiles} files");
         return $objectFiles;
     }
 
@@ -2883,19 +3292,21 @@ CODE;
         $this->memoizeGeneratedCompileInputs = true;
         $this->generatedCompileInputCache = [];
         $this->generatedSdkHeaderMtime = null;
+        $this->generatedIncludeRoot = null;
         try {
             return $this->compileWithProcessPoolUncached($sourceFiles, $job);
         } finally {
             $this->memoizeGeneratedCompileInputs = false;
             $this->generatedCompileInputCache = [];
             $this->generatedSdkHeaderMtime = null;
+            $this->generatedIncludeRoot = null;
         }
     }
 
     private function compileWithProcessPoolUncached(array $sourceFiles, int $job): array
     {
         $totalFiles = count($sourceFiles);
-        $this->climate->lightBlue("Starting parallel compilation with {$job} jobs for {$totalFiles} files");
+        $this->climate->lightBlue("Preparing native compilation for {$totalFiles} files with {$job} jobs");
         $progress = null;
         if (!$this->noProgress) {
             $progress = new Progressbar();
@@ -2940,6 +3351,13 @@ CODE;
             $taskMetadata[$object] = $task;
         }
 
+        $toCompile = count($tasks);
+        $this->climate->lightBlue(sprintf(
+            'Compilation plan: %d cached, %d to compile (%d total)',
+            $completedBeforeDispatch,
+            $toCompile,
+            $totalFiles,
+        ));
         if ($completedBeforeDispatch > 0 && !$this->noProgress) {
             $progress->renderInPlace($completedBeforeDispatch, $totalFiles, 'Compiling');
         }
@@ -2989,7 +3407,9 @@ CODE;
         if ($result['failures'] !== []) {
             throw new \Exception('Compilation failed for: ' . implode(', ', $result['failures']));
         }
-        $this->climate->green("Successfully compiled {$totalFiles} files");
+        $this->climate->green(
+            "Successfully prepared {$totalFiles} files ({$completedBeforeDispatch} cached, {$toCompile} compiled)",
+        );
         // Parallel completion and cache-hit order are intentionally unrelated
         // to dependency order. Return objects in the stable source-list order
         // so the link command (and therefore its cache key) is reproducible.
@@ -3037,7 +3457,8 @@ CODE;
 
     private function getLinkCacheMetadataFile(string $targetFile): string
     {
-        return $this->getBuildDir() . DIRECTORY_SEPARATOR . 'cache'
+        // Both modes overwrite the same executable. Only the last link command can be a hit.
+        return ($this->treeShakingBuildRoot ?? $this->getBuildDir()) . DIRECTORY_SEPARATOR . 'cache'
             . DIRECTORY_SEPARATOR . 'link' . DIRECTORY_SEPARATOR
             . basename($targetFile) . '.typephp-link-cache';
     }
@@ -3385,12 +3806,15 @@ CODE;
         $code .= '#include <typephp_fiber_generator.h>' . PHP_EOL;
         if ($sourceFile !== null && $this->declarationHeaderFiles !== []) {
             $code .= '#include <' . $this->getRuntimeDeclarationHeaderName() . '>' . PHP_EOL;
-            foreach ($this->getDeclarationHeadersForFile($sourceFile, false) as $header) {
+            foreach ($this->getDeclarationHeaderDependencies($sourceFile, $functions) as $header) {
                 $code .= '#include <' . $header . '>' . PHP_EOL;
             }
         }
         $code .= PHP_EOL;
 
+        if ($sourceFile === null || $this->declarationHeaderFiles === []) {
+            $code .= $this->genNativeEnumDeclarations();
+        }
         $code .= $this->genNativeObjectDeclarations($sourceFile);
 
         if ($this->isBuildModeLib()) {
@@ -3412,7 +3836,7 @@ CODE;
             if ($func->abstractMethod) {
                 continue;
             }
-            if ($func->method && $this->isNativeObjectClass($func->declaringClass)) {
+            if ($func->method && $this->isNativePointerClass($func->declaringClass)) {
                 // Native methods are declared directly in their generated C++
                 // class. They deliberately have no php_* free-function ABI.
                 continue;
@@ -3437,12 +3861,16 @@ CODE;
                     $list[] = $arg;
                 }
             }
+            if (($result = $this->nativeContainerResultType($func)) !== null) {
+                array_unshift($list, $result . ' &typephp_result');
+            }
             $params = implode(', ', $list);
             $functionAttribute = $this->getFunctionOptimizationAttribute($func);
-            $returnType = $func->returnsByRef
-                ? Type::REF
-                : ($this->getNativeObjectReturnType($func) ?? $func->returnType);
+            $returnType = $this->getNativeMethodReturnCppType($func);
             $code .= $functionDeclarationPrefix . $functionAttribute . $returnType . ' ' . self::PREFIX . $name . '(' . $params . ');' . PHP_EOL;
+            if ($func->throwFactory) {
+                $code .= 'php::Object typephp_exception_' . $name . '(' . $params . ');' . PHP_EOL;
+            }
             if ($func->hasMultiReturn()) {
                 $code .= 'namespace ' . self::MULTI_RETURN_NAMESPACE . ' {' . PHP_EOL;
                 $code .= $functionDeclarationPrefix . $functionAttribute . $func->getMultiReturnCppType() . ' ' . self::PREFIX . $name . '(' . $params . ');' . PHP_EOL;
@@ -3453,11 +3881,25 @@ CODE;
         return $code;
     }
 
+    private function sourceHeaderStem(string $file): string
+    {
+        // Materialized sources live inside the build tree. Repeating the
+        // absolute worker directory in the filename can exceed MSVC's MAX_PATH.
+        $normalized = str_replace('\\', '/', $file);
+        $build = str_replace('\\', '/', $this->getBuildDir()) . '/';
+        if (str_starts_with($normalized, $build)) {
+            $path = 'build_' . substr(hash('sha256', $build), 0, 10) . '/' . substr($normalized, strlen($build));
+        } else {
+            $path = $this->getRelativePath($file);
+        }
+        $path = str_replace(['.stub.php', '.php'], '', $path);
+        return $this->escapeFileName(str_replace(['/', '\\'], '_', $path));
+    }
+
     public function getDeclarationHeaderFile(string $file, bool $relative = false): string
     {
         $realFile = realpath($file) ?: $file;
-        $path = $this->getRelativePath(str_replace(['.stub.php', '.php'], '', $realFile));
-        $name = $this->escapeFileName(str_replace(['/', '\\'], '_', $path));
+        $name = $this->sourceHeaderStem($realFile);
         $name .= '_' . substr(hash('sha256', str_replace('\\', '/', $realFile)), 0, 10);
         $absolute = $this->getIncludeDir() . '/php_' . $this->targetName . '_' . $name . '_decl.h';
         return $relative ? basename($absolute) : $absolute;
@@ -3491,16 +3933,160 @@ CODE;
         if ($includeOwn && isset($this->declarationHeaderFiles[$file])) {
             $headers[] = $this->declarationHeaderFiles[$file];
         }
-        foreach ($this->getFileSymbolUses($file) as $symbol) {
-            $dependencyFile = $this->getSymbolDeclarationFile($symbol);
-            if ($dependencyFile === null || $dependencyFile === $file) {
-                continue;
-            }
-            if (isset($this->declarationHeaderFiles[$dependencyFile])) {
-                $headers[] = $this->declarationHeaderFiles[$dependencyFile];
+        $owners = [$file, ...$this->getComposedTraitSourceFiles($file)];
+        foreach (array_unique($owners) as $owner) {
+            foreach ($this->getFileSymbolUses($owner) as $symbol) {
+                $dependencyFile = $this->getSymbolDeclarationFile($symbol);
+                if ($dependencyFile === null || $dependencyFile === $file) {
+                    continue;
+                }
+                if (isset($this->declarationHeaderFiles[$dependencyFile])) {
+                    $headers[] = $this->declarationHeaderFiles[$dependencyFile];
+                }
             }
         }
         $headers = array_values(array_unique($headers));
+        sort($headers, SORT_STRING);
+        return $headers;
+    }
+
+    /**
+     * Trait method bodies are emitted into each consuming class translation
+     * unit, while their symbol uses are recorded under the trait source file.
+     * Include those dependencies alongside the file's own uses.
+     *
+     * @return list<string>
+     */
+    private function getComposedTraitSourceFiles(string $file): array
+    {
+        $queue = [];
+        foreach ($this->symbols->classes() as $classDef) {
+            if ($classDef->sourceFile === $file) {
+                foreach ($classDef->usedTraits as $trait) {
+                    $queue[] = $trait;
+                }
+            }
+        }
+        $visited = [];
+        $traitFiles = [];
+        while ($queue !== []) {
+            $traitName = array_pop($queue);
+            $key = strtolower(ltrim($traitName, '\\'));
+            if ($key === '' || isset($visited[$key]) || !$this->hasClass($traitName)) {
+                continue;
+            }
+            $visited[$key] = true;
+            $traitDef = $this->getClass($traitName);
+            if ($traitDef->trait === null) {
+                continue;
+            }
+            if ($traitDef->sourceFile !== $file && $traitDef->sourceFile !== '') {
+                $traitFiles[$traitDef->sourceFile] = true;
+            }
+            foreach ($traitDef->usedTraits as $nestedTrait) {
+                $queue[] = $nestedTrait;
+            }
+        }
+        return array_keys($traitFiles);
+    }
+
+    /**
+     * Declaration headers referenced by a file's own header. Bodies are not
+     * part of that header, so only declaration signatures and native class
+     * layouts may pull in other headers.
+     *
+     * @param array<FunctionDef> $functions
+     * @return list<string>
+     */
+    private function getDeclarationHeaderDependencies(string $sourceFile, array $functions): array
+    {
+        $dependencies = [];
+        $addClass = function (?string $class) use (&$dependencies, $sourceFile): void {
+            if ($class === null || $class === '' || !$this->isNativeObjectClass($class)) {
+                return;
+            }
+            $class = ltrim($class, '\\');
+            if (!$this->hasClass($class)) {
+                return;
+            }
+            $classFile = $this->getClass($class)->sourceFile;
+            if ($classFile === $sourceFile || !isset($this->declarationHeaderFiles[$classFile])) {
+                return;
+            }
+            $dependencies[$classFile] = $this->declarationHeaderFiles[$classFile];
+        };
+        $addSignature = function (FunctionDef $function) use ($addClass): void {
+            if (!$function->returnsByRef) {
+                if ($function->returnType === Type::OBJECT) {
+                    $addClass($function->returnClass);
+                }
+                foreach ($function->callbackReturn['classes'] ?? [] as $class) {
+                    $addClass($class);
+                }
+            }
+            foreach ($function->argInfoList as $argument) {
+                if ($argument->variadic) {
+                    continue;
+                }
+                if ($argument->type === Type::OBJECT) {
+                    $addClass($argument->declaredClass ?: $argument->class);
+                }
+                foreach ($argument->callbackSignature['classes'] ?? [] as $class) {
+                    $addClass($class);
+                }
+                if ($argument->stdContainer !== null) {
+                    $addClass($argument->stdContainer['class'] ?? null);
+                }
+            }
+        };
+
+        foreach ($functions as $function) {
+            if ($function->abstractMethod
+                || ($function->method && $this->isNativeObjectClass($function->declaringClass))) {
+                continue;
+            }
+            $addSignature($function);
+        }
+        foreach ($this->getNativeObjectClassesInDeclarationOrder() as $class) {
+            if ($class->sourceFile !== $sourceFile) {
+                continue;
+            }
+            $addClass($class->extends);
+            foreach ($class->properties as $property) {
+                if ($property->flags & Modifiers::STATIC
+                    || $this->isNativeObjectInheritedPropertyRedeclaration($class, $property)) {
+                    continue;
+                }
+                if ($property->type === Type::OBJECT) {
+                    $addClass($property->class);
+                }
+                foreach ($property->callbackSignature['classes'] ?? [] as $callbackClass) {
+                    $addClass($callbackClass);
+                }
+                if ($property->stdContainer !== null) {
+                    $addClass($property->stdContainer['class'] ?? null);
+                }
+            }
+            foreach ($class->methods as $method) {
+                if ($method->functionDef !== null && !($method->flags & Modifiers::ABSTRACT)) {
+                    $addSignature($method->functionDef);
+                }
+            }
+            $constructor = $this->findNativeObjectMethod($class->getNamespacedName(false), '__construct');
+            if ($constructor?->functionDef !== null) {
+                $addSignature($constructor->functionDef);
+            }
+            foreach ([...$class->methods, ...$class->abstractMethodDefs] as $method) {
+                foreach ($this->getNativeVirtualMethodSlots($class, $method) as $slot) {
+                    $slotMethod = $slot[1];
+                    if ($slotMethod->functionDef !== null) {
+                        $addSignature($slotMethod->functionDef);
+                    }
+                }
+            }
+        }
+
+        $headers = array_values(array_unique($dependencies));
         sort($headers, SORT_STRING);
         return $headers;
     }
@@ -3537,6 +4123,7 @@ CODE;
         $runtimeHeader = $this->getIncludeDir() . '/' . $this->getRuntimeDeclarationHeaderName();
         $this->writeFile($runtimeHeader, '#pragma once' . PHP_EOL . PHP_EOL
             . $this->renderDataDeclarations(null, true, false)
+            . $this->genNativeEnumDeclarations()
             . $this->genNativeObjectForwardDeclarations());
         $functionsBySource = null;
         foreach ($this->declarationHeaderFiles as $file => $header) {
@@ -3705,8 +4292,15 @@ CODE;
 
     public function isNativeFunctionForStub(string $function): bool
     {
-        return $this->hasFunction($function)
-            && $this->functionRequiresNativeAbi($this->getFunction($function));
+        // gen_stub passes a PHP name, while the symbol table uses the C++ name.
+        $name = ltrim($function, '\\');
+        $symbol = $this->escapeNamespace($name);
+        if (!$this->hasFunction($symbol)) {
+            return false;
+        }
+        $definition = $this->getFunction($symbol);
+        return !$definition->method && strcasecmp($definition->getNamespacedName(), $name) === 0
+            && $this->functionRequiresNativeAbi($definition);
     }
 
     public function isNativeMethodForStub(string $class, string $method): bool
@@ -3717,9 +4311,7 @@ CODE;
 
     public function getArgInfoHeaderFile(string $file, bool $relative = false): string
     {
-        $filePath = $this->getRelativePath(str_replace(['.stub.php', '.php'], '', $file));
-        $filename = self::PREFIX . str_replace(['/', '\\'], '_', $filePath);
-        $filename = $this->escapeFileName($filename);
+        $filename = self::PREFIX . $this->sourceHeaderStem($file);
         $absPath = $this->getIncludeDir() . "/{$filename}_arginfo.h";
         if ($relative) {
             return ltrim($this->removeCommonPrefix($this->getIncludeDir(), $absPath), '/');
@@ -3747,7 +4339,8 @@ CODE;
             ...$globalHeaders,
             ...$declarationHeaders,
             ...$this->localHeaders,
-        ]) . $this->renderGlobalDeclarationsForSource($this->file);
+        ]) . $this->renderGlobalDeclarationsForSource($this->file)
+            . ($this->usesThreads ? $this->threadDeclarations(array_keys($this->threadBodies)) : '');
     }
 
     private function renderGlobalDeclarationsForSource(string $sourceFile): string
@@ -3755,7 +4348,7 @@ CODE;
         $lines = [];
         foreach ($this->globalVarsInFile[$sourceFile] ?? [] as $name => $_) {
             $cppType = isset($this->nativeGlobalObjects[$name])
-                ? $this->getNativeObjectPointerType($this->nativeGlobalObjects[$name])
+                ? $this->getNativeStorageType($this->nativeGlobalObjects[$name])
                 : Type::VAR;
             $lines[] = 'extern THREAD_LOCAL ' . $cppType . ' ' . $this->escapeGlobalVar($name) . ';';
         }
@@ -3792,18 +4385,25 @@ CODE;
                 }
             }
             // Attribute factories and default-value helpers reference symbols
-            // declared in their source headers (including constant storage).
+            // declared in source headers (including constant storage). Factory
+            // wrappers call the factory function declared in their own source
+            // header; default-value helpers include only the headers of the
+            // symbols recorded while lowering their default expressions, so an
+            // unrelated body dependency cannot invalidate this translation unit.
             foreach ($this->symbols->functions() as $functionDef) {
-                $requiresDeclaration = $functionDef->attributeFactory;
+                if ($functionDef->attributeFactory) {
+                    $header = $this->declarationHeaderFiles[$functionDef->sourceFile] ?? null;
+                    if ($header !== null) {
+                        $declarationHeaders[] = $header;
+                    }
+                }
                 foreach ($functionDef->argInfoList as $argument) {
-                    $requiresDeclaration = $requiresDeclaration || $argument->hasDefaultValue();
-                }
-                if (!$requiresDeclaration) {
-                    continue;
-                }
-                $header = $this->declarationHeaderFiles[$functionDef->sourceFile] ?? null;
-                if ($header !== null) {
-                    $declarationHeaders[] = $header;
+                    foreach ($argument->defaultDependencySymbols as $symbol) {
+                        $dependencyFile = $this->getSymbolDeclarationFile($symbol);
+                        if ($dependencyFile !== null && isset($this->declarationHeaderFiles[$dependencyFile])) {
+                            $declarationHeaders[] = $this->declarationHeaderFiles[$dependencyFile];
+                        }
+                    }
                 }
             }
         }
@@ -3839,7 +4439,7 @@ CODE;
                 'std/misc.h',
                 'std/random.h',
             ]
-            : $this->globalHeaders;
+            : ($this->isWasiTarget() ? $this->globalHeaders : [...$this->globalHeaders, 'typephp_buffer.h']);
     }
 
     /** @param list<string> $headers */
@@ -3880,18 +4480,24 @@ CODE;
     }
 
     /**
-     * Finalize whole-program metadata required to materialize non-empty array
+     * Finalize whole-program metadata required to materialize runtime
      * property defaults. This cannot be a side effect of per-file conversion:
      * an incrementally reused file does not run genClassWrapper(), while the
      * regenerated extension source still needs the custom object allocator.
      */
-    protected function finalizeRequestArrayDefaultMetadata(): void
+    protected function finalizeRuntimePropertyDefaults(): void
     {
         foreach ($this->symbols->classes() as $classDef) {
-            if ($classDef->trait !== null || $classDef->nativeObject) {
+            if ($classDef->trait !== null || $classDef->isNative()) {
                 continue;
             }
             foreach ($classDef->properties as $property) {
+                // A mutable box belongs to one instance (or one request for
+                // statics). It cannot live in Zend's shared default table.
+                if ($property->stdContainer !== null && $property->defaultExpr === null && !$property->virtual) {
+                    $property->default = $this->genStdBoxDefault($property->stdContainer);
+                    $property->requiresRuntimeDefaultInit = !$property->isStatic();
+                }
                 if ($property->isStatic() || !$property->requiresRuntimeDefaultInit) {
                     continue;
                 }
@@ -4010,11 +4616,11 @@ CODE;
         return $code === '' ? '' : "// request array property defaults\n{$code}";
     }
 
-    public function genClassPropertyInit(): string
+    public function genClassPropertyInit(bool &$hasCallbackProperties = false): string
     {
         $code = '';
         foreach ($this->classCeList as $ce) {
-            $info = $this->classCeInfo[$ce] ?? $this->getInternalCeInfo($ce);
+            $info = $this->classCeInfo[$ce];
             $code .= "{$ce} = {$info['func']}({$info['args']});\n";
             $classDef = !empty($info['classDef']) ? $info['classDef'] : null;
 
@@ -4093,6 +4699,13 @@ CODE;
                 $needsHookReadHandler = false;
                 $needsHookWriteHandler = false;
                 foreach ($classDef->properties as $property) {
+                    if ($property->callbackSignature !== null) {
+                        $hasCallbackProperties = true;
+                        $needsHookWriteHandler = $needsHookWriteHandler || !$property->isStatic();
+                        $code .= "typephp_register_callback_property(module_number, {$ce}, "
+                            . $this->genCharPtr($property->name, true) . ', '
+                            . $this->callbackSignatureInitializer($property->callbackSignature) . ');' . PHP_EOL;
+                    }
                     if ($property->getter !== null) {
                         $needsHookReadHandler = true;
                         $needsHookWriteHandler = true;
@@ -4379,7 +4992,7 @@ CODE;
 
         // Propagate array constants to child classes that don't override them
         foreach ($this->symbols->classes() as $className => $classDef) {
-            if ($classDef->nativeObject) {
+            if ($classDef->isNative()) {
                 continue;
             }
             $ownConstNames = [];
@@ -4522,6 +5135,9 @@ CODE;
     {
         $cfg = $this->getProjectYamlLoader()->load($path);
         $projectDir = dirname($path);
+        if ($this->climate->arguments->get('tree-shaking') && array_key_exists('tree-shaking', $cfg)) {
+            $this->treeShakingRules = $cfg['tree-shaking'];
+        }
 
         if (array_key_exists('version', $cfg)) {
             if (!is_string($cfg['version']) || trim($cfg['version']) === '') {
@@ -5019,15 +5635,18 @@ CODE;
         return $this->projectYamlLoader;
     }
 
-    protected function getInternalCeInfo(string $ce): array
+    protected function getInternalCeInfo(string $name): array
     {
-        // This metadata is consumed only by genClassPropertyInit() in MINIT to
-        // register compiled classes against internal parents/interfaces. It is
-        // deliberately separate from both persistentClassMap (module-lifetime
-        // lazy call-site cache) and classMap (request-lifetime dynamic cache).
+        // Preserve the PHP name here. A C++ symbol cannot distinguish namespace
+        // separators from underscores. Never autoload user code for metadata.
+        $name = ltrim($name, '\\');
+        $reflection = class_exists($name, false) || interface_exists($name, false)
+            ? Reflection::getClass($name)
+            : null;
         return [
             'func' => 'php::getInternalClassEntrySafe',
-            'args' => '"' . substr($ce, strlen(self::PREFIX . 'class_entry_')) . '"',
+            'args' => $this->genCharPtr($name, true),
+            'extension' => $reflection !== null && $reflection->isInternal() ? $reflection->getExtensionName() : null,
         ];
     }
 
@@ -5042,6 +5661,7 @@ CODE;
 
     protected function doConvert(string $phpCode): string
     {
+        $this->threadBodies = [];
         $this->generatedMethodBodies = [];
         $this->climate->info('convert: ' . $this->getRelativePath($this->file));
 
@@ -5102,7 +5722,7 @@ CODE;
         }
 
         foreach ($this->classesDefineInFile as $classDef) {
-            if ($classDef->nativeObject) {
+            if ($classDef->isNative()) {
                 continue;
             }
             $cppCode .= $this->genClassWrapper($classDef);
@@ -5119,6 +5739,8 @@ CODE;
             $cppCode .= $this->genFunctionWrapper($functionDef);
         }
 
+        $this->threadEntries[$this->file] = array_keys($this->threadBodies);
+        $cppCode .= implode('', $this->threadBodies);
         $constDataCode = '';
         foreach ($this->constData as $name => $data) {
             $constDataCode .= 'static const unsigned char ' . $name . '[] = {' . $data . '};' . PHP_EOL;
@@ -5153,6 +5775,7 @@ CODE;
                 $tmpCe = self::PREFIX . 'class_entry_' . $this->escapeCeName($parent);
                 // A non-existent interface is likely a built-in interface
                 if (!$this->hasInterface($parent)) {
+                    $this->classCeInfo[$tmpCe] = $this->getInternalCeInfo($parent);
                     $sorter->add($tmpCe);
                 }
                 $deps[] = $tmpCe;
@@ -5168,7 +5791,7 @@ CODE;
         }
 
         foreach ($this->symbols->classes() as $classDef) {
-            if ($classDef->trait !== null || $classDef->nativeObject) {
+            if ($classDef->trait !== null || $classDef->isNative()) {
                 continue;
             }
             $ce = $this->getClassCe($classDef);
@@ -5178,6 +5801,7 @@ CODE;
                 // A non-existent parent is likely a built-in class
                 $tmpCe = $this->getParentClassCe($classDef);
                 if (!$this->hasClass($parent)) {
+                    $this->classCeInfo[$tmpCe] = $this->getInternalCeInfo($parent);
                     $sorter->add($tmpCe);
                 }
                 $deps[] = $tmpCe;
@@ -5188,6 +5812,7 @@ CODE;
                 foreach ($implements as $interface) {
                     $tmpCe = self::PREFIX . 'class_entry_' . $this->escapeCeName($interface);
                     if (!$this->hasInterface($interface)) {
+                        $this->classCeInfo[$tmpCe] = $this->getInternalCeInfo($interface);
                         $sorter->add($tmpCe);
                     }
                     $deps[] = $tmpCe;
@@ -6598,7 +7223,9 @@ CODE;
             $this->checkAbstractMethodsAreImplemented($class);
         }
         $code = $this->genNativeMethod($methodCodes);
-        if ($this->classDef->nativeObject) {
+        if ($this->classDef->nativeEnum) {
+            $code .= $this->genNativeEnumDefinition($this->classDef);
+        } elseif ($this->classDef->nativeObject) {
             $code .= $this->genNativeObjectRuntimeDefinition($this->classDef);
         }
 
@@ -6734,6 +7361,19 @@ CODE;
     ): void {
         parent::finalizeClassDeclarationExpressions($class);
 
+        // Stub bodies skip parseClass(), but ordinary Native stubs can still override a PHP or stub base.
+        if ($class instanceof Node\Stmt\Class_ && $this->classDef->nativeStub !== null && $this->classDef->extends !== '') {
+            $this->checkPropertyOverride($class);
+            foreach ($this->classDef->methods as $method) {
+                if ($method->node !== null) {
+                    $this->method = $method->name;
+                    $this->methodDef = $method;
+                    $this->checkParentMethodCanBeOverridden($method->node, $method->name);
+                }
+            }
+            $this->resetMethod();
+        }
+
         if ($class instanceof Node\Stmt\Trait_ || $this->classDef->usedTraits === []) {
             return;
         }
@@ -6784,6 +7424,10 @@ CODE;
     {
         $code = '';
         foreach ($methodCodes as $methodCode) {
+            // Record the final emission order after trait composition and overrides.
+            if ($this->splitTranslationUnitsEnabled && !$this->classDef->nativeObject && $methodCode !== '') {
+                $this->generatedMethodBodies[] = $methodCode;
+            }
             $code .= $methodCode . PHP_EOL;
         }
         $code .= PHP_EOL;
@@ -6832,6 +7476,7 @@ CODE;
 
         $callParams = '';
         $refWrapVars = [];
+        $typedRefArgs = [];
         $copyDirectly = $this->canCopyFrameArgumentsDirectly($functionDef);
         foreach ($functionDef->argInfoList as $k => $argInfo) {
             if ($copyDirectly) {
@@ -6888,8 +7533,16 @@ CODE;
                     $refWrapVars[] = $wrapVar;
                     $cppCode .= $this->getIndent() . 'php::RefWrap<' . $referencedType . '> '
                         . $wrapVar . '(' . $argExpr . ');' . PHP_EOL;
+                    // Two Zend arguments may reference the same slot. Bind both
+                    // T& parameters to the first proxy so writes are visible immediately.
+                    $binding = $wrapVar . '.typed()';
+                    foreach ($typedRefArgs[$referencedType] ?? [] as $previousWrap => $previousArg) {
+                        $binding = $wrapVar . '.ref().unwrap_ptr() == ' . $previousWrap . '.ref().unwrap_ptr()'
+                            . ' ? ' . $previousArg . ' : ' . $binding;
+                    }
+                    $typedRefArgs[$referencedType][$wrapVar] = $var;
                     $cppCode .= $this->getIndent() . $cppType . ' ' . $var . ' = '
-                        . $wrapVar . '.typed();' . PHP_EOL;
+                        . $binding . ';' . PHP_EOL;
                 } elseif ($this->isStrictScalarType($argInfo->type)) {
                     $rawVar = 'raw_' . $var;
                     $cppCode .= $this->getIndent() . Type::VAR . ' ' . $rawVar . ' = ' . $argExpr . ';' . PHP_EOL;
@@ -7034,7 +7687,7 @@ CODE;
 
         // Interfaces have no method bodies
         if ($classDef instanceof ClassDef && $classDef->trait === null) {
-            if ($classDef->nativeObject) {
+            if ($classDef->isNative()) {
                 return '';
             }
             $methods = $classDef->methods;
@@ -7042,7 +7695,11 @@ CODE;
                 if ($this->functionRequiresNativeAbi($methodDef->functionDef)) {
                     continue;
                 }
-                $cppCode .= $this->genMethodWrapper($classDef, $methodDef);
+                $wrapper = $this->genMethodWrapper($classDef, $methodDef);
+                if ($this->splitTranslationUnitsEnabled) {
+                    $this->generatedMethodBodies[] = $wrapper;
+                }
+                $cppCode .= $wrapper;
             }
         }
 
@@ -7090,8 +7747,12 @@ CODE;
             return '';
         }
 
-        if ($this->class) {
-            if ($this->classDef->nativeObject) {
+        $nativeStaticMethod = $this->classDef?->nativeObject && $v instanceof Node\Stmt\ClassMethod && $v->isStatic();
+        if ($this->class && !$nativeStaticMethod) {
+            if ($this->classDef->nativeEnum) {
+                $this->addArgument('this_', $this->nativeEnumType($this->classDef));
+                $this->addNativeObject('this_', $this->classDef->getNamespacedName(false));
+            } elseif ($this->classDef->nativeObject) {
                 $this->addArgument('this_', $this->getNativeObjectCppName($this->classDef) . ' &');
                 $this->addNativeObject('this_', $this->classDef->getNamespacedName(false));
             } else {
@@ -7164,22 +7825,7 @@ CODE;
                 $this->context->setInferredLocalType($varName, $type);
             }
 
-            $promotions = (new NativeObjectStackPromotionAnalyzer(
-                fn (Expr\New_ $allocation): ?string => $this->resolveNewExprClass($allocation),
-                fn (string $class): bool => $this->nativeObjectClassCanUseStackStorage($class),
-                fn (string $class, string $method): bool => $this->nativeObjectMethodPreservesReceiver(
-                    $class,
-                    $method,
-                ),
-            ))->analyze($v->stmts);
-            foreach ($promotions as $varName => $promotion) {
-                $escapedName = $this->escapeVarName($varName);
-                $this->context->nativeStackPromotions[$escapedName] = [
-                    'class' => $promotion['class'],
-                    'slot' => $escapedName . '__native_stack_slot',
-                    'allocationId' => spl_object_id($promotion['allocation']),
-                ];
-            }
+            $this->prepareNativeObjectLocals($v->stmts, $optimizedLoopVars);
         }
 
         if ($v->stmts && !$this->class && $this->methodDef === null) {
@@ -7190,8 +7836,13 @@ CODE;
                 }
             }
             $candidates = (new LocalClosureAnalyzer($this->useFunctions))->analyze($v->stmts, $excludedNames);
-            foreach ($candidates as $candidateName => $_candidate) {
-                if ($this->hasVar($this->escapeVarName($candidateName))) {
+            foreach ($candidates as $candidateName => $candidate) {
+                $local = $this->escapeVarName($candidateName);
+                // use (&$self) provisionally reserves a Variant before escape
+                // analysis. Only a proven self-call can replace this slot.
+                if ($this->hasVar($local) && !(isset($this->context->varTypeDegradations[$local])
+                    && $this->isPlainMixedLocal($candidate['assignment']->var, $local)
+                    && LocalClosureAnalyzer::capturesSelf($candidate['closure'], $candidateName))) {
                     unset($candidates[$candidateName]);
                 }
             }
@@ -7204,7 +7855,7 @@ CODE;
             if ($v->stmts) {
                 $stmts = $this->parseStmts($v->stmts);
             }
-            if (!$this->isReturnStmtInLastLine($v->stmts ?? [])) {
+            if (!$this->functionDef->throwFactory && !$this->isReturnStmtInLastLine($v->stmts ?? [])) {
                 $returnCode = $this->genReturnCode();
                 if ($returnCode !== '') {
                     $stmts .= rtrim($returnCode, "\r\n") . PHP_EOL;
@@ -7220,7 +7871,10 @@ CODE;
             ? $this->functionDef->getMultiReturnCppType()
             : ($this->functionDef->returnsByRef
                 ? Type::REF
-                : ($this->getNativeObjectReturnType($this->functionDef) ?? $this->getReturnType()));
+                : ($this->nativeCallbackType($this->functionDef->callbackReturn) ?? $this->getNativeObjectReturnType($this->functionDef) ?? $this->getReturnType()));
+        if ($this->nativeContainerResultType($this->functionDef) !== null) {
+            $cppReturnType = Type::VOID;
+        }
         $nativeName = self::PREFIX . $name;
         $nativeClassMethod = $this->classDef?->nativeObject === true;
         $functionAttribute = $this->getFunctionOptimizationAttribute($this->functionDef);
@@ -7249,12 +7903,28 @@ CODE;
         ) . ')';
 
         $code = $functionDeclCode . ' {' . PHP_EOL;
+        if ($this->functionDef->throwFactory) {
+            $factory = 'typephp_exception_' . $name;
+            $forward = implode(', ', $this->getNativeMethodArgumentNames($this->functionDef));
+            $code .= '    ' . ($cppReturnType === Type::VOID ? '' : 'return ')
+                . 'php::throwException(' . $factory . '(' . $forward . '));' . PHP_EOL . '}' . PHP_EOL;
+            $code .= 'php::Object ' . $factory . '(' . $this->getNativeMethodParameterDeclarations($this->functionDef)
+                . ') {' . PHP_EOL;
+        }
         $this->indentLevel++;
-        $preamble = $nativeClassMethod
+        $preamble = $nativeClassMethod && !$nativeStaticMethod
             ? $this->getIndent() . 'auto &this_ = *this;' . PHP_EOL
             : '';
         $preamble .= $this->genDegradedArgumentLocals();
         $preamble .= $stdParameterBindings;
+        // Promote the constructor's class entry before scope declarations so
+        // promoted-property writes reuse the function-local class entry slot.
+        foreach ($this->functionDef->argInfoList as $argInfo) {
+            if ($argInfo->property && $this->class !== '' && !$this->classDef?->nativeObject) {
+                $this->getLocalClassEntryPtr($this->getFullClassName());
+                break;
+            }
+        }
         $preamble .= $this->genScopeVarDecl();
         $preamble .= $this->genNativeObjectParameterChecks($this->functionDef);
         // Runtime union/nullable parameter type checks
@@ -7292,6 +7962,11 @@ CODE;
             $code .= $this->genUserCodeCallableScopeGuard();
         }
 
+        if (!$this->debug && !$this->varIntTypes && !$this->bigintTypes && !$this->decimalTypes
+            && !$this->isWasiTarget() && $v instanceof Node\Stmt\Function_ && $v->stmts) {
+            $recursion = new IntegerRecursion($name, $this->getPlatform()->getIntegerLiteralSuffix(), $this->indentStr);
+            $code .= $recursion->generate($this->functionDef, $v->stmts, $this->genTmpVarName(), $this->genTmpVarName());
+        }
         $code .= $stmts;
         $code .= "}\n";
 
@@ -7786,6 +8461,9 @@ CODE;
         string $childClass,
         string $parentClass,
     ): bool {
+        if ($parentFuncDef->callbackReturn !== $childFuncDef->callbackReturn) {
+            return false;
+        }
         if ($parentFuncDef->containerReturn !== null || $childFuncDef->containerReturn !== null) {
             return $parentFuncDef->containerReturn === $childFuncDef->containerReturn;
         }
@@ -7832,11 +8510,15 @@ CODE;
             );
         }
 
-        if ($functionDef->returnTypeKeyword === 'static') {
-            return [['kind' => 'isStatic', 'class' => $declaringClass]];
-        }
-        if ($returnType === Type::OBJECT && $returnClass !== '') {
-            return [['kind' => 'instanceof', 'class' => $returnClass]];
+        if ($functionDef->returnTypeKeyword === 'static' || ($returnType === Type::OBJECT && $returnClass !== '')) {
+            $types = $functionDef->returnTypeKeyword === 'static'
+                ? [['kind' => 'isStatic', 'class' => $declaringClass]]
+                : [['kind' => 'instanceof', 'class' => $returnClass]];
+            // ?NativeClass uses a pointer and a separate nullable flag, without a union typeCheck.
+            if ($functionDef->returnNullable) {
+                $types[] = ['kind' => 'isNull'];
+            }
+            return $types;
         }
 
         $declaredType = strtolower($returnTypeStr);
@@ -8012,6 +8694,9 @@ CODE;
         }
 
         $declaredClass = $arg->declaredClass ?: $arg->class;
+        if ($arg->type === Type::OBJECT && $arg->nullable && $this->isNativeObjectClass($declaredClass)) {
+            return [['kind' => 'instanceof', 'class' => $declaredClass], ['kind' => 'isNull']];
+        }
         // Typed-ref is a native ABI detail. Signature compatibility is based
         // on the PHP value type plus the independently checked byRef flag.
         return match (Type::getReferencedType($arg->type)) {
@@ -8201,7 +8886,7 @@ CODE;
             // Zend validates ordinary classes while registering their class
             // entries. Only Native classes need the compiler-side reflection
             // contract because they deliberately have no zend_class_entry.
-            if ($classDef->nativeObject) {
+            if ($classDef->isNative()) {
                 $this->checkInternalInterfaceImplementation($node, $classDef, $interfaceName);
             }
             return;
@@ -8601,8 +9286,11 @@ CODE;
                     }
                     if ($childProp->type !== $parentProp->type
                         || $childProp->class !== $parentProp->class
+                        || ($childProp->nullable !== $parentProp->nullable && $this->isNativeObjectClass($parentProp->class))
                         || $childProp->nativeStorageType !== $parentProp->nativeStorageType
-                        || ($classDef->nativeObject && $childProp->stdContainer !== $parentProp->stdContainer)
+                        || $childProp->stdContainer !== $parentProp->stdContainer
+                        || $childProp->typedArray !== $parentProp->typedArray
+                        || $childProp->callbackSignature !== $parentProp->callbackSignature
                     ) {
                         $this->fatalError($classStmt,
                             "Declaration of `{$className}::\${$name}` must be compatible " .
@@ -9176,9 +9864,6 @@ CODE;
             // only run in the implementation phase.
             $this->checkParentMethodCanBeOverridden($v, $name);
             $methodCodes[$name] = $this->parseFunction($v);
-            if ($this->splitTranslationUnitsEnabled && !$this->classDef->nativeObject && $methodCodes[$name] !== '') {
-                $this->generatedMethodBodies[] = $methodCodes[$name];
-            }
         } elseif ($this->classDef->trait === null
             && !is_string($v->getAttribute(self::TRAIT_ORIGIN_ATTRIBUTE))
             && $this->classDef->hasAbstractMethod($name)
@@ -9303,16 +9988,13 @@ CODE;
     private function installComposedTraitMethod(Node\Stmt\ClassMethod $methodStmt): void
     {
         $name = $methodStmt->name->toString();
-        $this->assertNativeMagicMethodSupported($methodStmt, $name);
+        $this->assertNativeMethodSupported($methodStmt, $name);
         $this->assertEnumMayIncludeMethod($methodStmt, $name);
         if ($this->classDef->hasMethod($name) || $this->classDef->hasAbstractMethod($name)) {
             return;
         }
 
         $flags = $this->parseModifiers($methodStmt->flags);
-        if ($this->classDef->nativeObject && ($flags & Modifiers::STATIC)) {
-            $this->fatalError($methodStmt, 'Native class static methods are not supported');
-        }
         $methodDef = new MethodDef($flags, $name);
         $methodDef->node = $methodStmt;
         $methodDef->traitOrigin = (string) $methodStmt->getAttribute(self::TRAIT_ORIGIN_ATTRIBUTE, '');
@@ -9406,6 +10088,7 @@ CODE;
             || $existing->class !== $incoming->class
             || $existing->nullable !== $incoming->nullable
             || $existing->typedArray != $incoming->typedArray
+            || $existing->callbackSignature !== $incoming->callbackSignature
             || $existing->stdContainer != $incoming->stdContainer
         ) {
             return false;

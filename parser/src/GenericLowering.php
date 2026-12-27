@@ -10,12 +10,17 @@ use PhpParser\Node\Name;
 use PhpParser\Node\Name\FullyQualified;
 use PhpParser\NodeVisitorAbstract;
 use TypePhp\Syntax\Node\GenericCall;
+use TypePhp\Syntax\Node\GenericConversion;
 use TypePhp\Syntax\Node\GenericType;
 
 /** Keep declarations printable as PHP, including exported library stubs. */
 final class GenericLowering extends NodeVisitorAbstract
 {
+    public const GENERATED = 'typephpGenericDeclaration';
     public const CONTAINER_ATTRIBUTE = 'TypePhp\Internal\StdContainer';
+    public const CLOSURE_CONVERSION = 'typephpClosureConversion';
+    public const BOX_CONVERSION = 'typephpBoxConversion';
+    public const ARRAY_CONVERSION = 'typephpArrayConversion';
     public const FACTORY = 'typephpGenericFactory';
     public const RETURN_ATTRIBUTE = 'TypePhp\Internal\StdReturn';
     public const SIGNATURE_ATTRIBUTE = 'TypePhp\Internal\StdSignature';
@@ -49,27 +54,38 @@ final class GenericLowering extends NodeVisitorAbstract
             && in_array(strtolower($node->name->name), self::CONTAINERS, true)) {
             throw new Error('std::' . $node->name->name . ' requires explicit generic type arguments', $node->getAttributes());
         }
+        if (($node instanceof Expr\MethodCall || $node instanceof Expr\NullsafeMethodCall)
+            && $node->name instanceof Node\Identifier && strncasecmp($node->name->name, 'toStd', 5) === 0
+            && in_array(strtolower(substr($node->name->name, 5)), self::CONTAINERS, true)) {
+            throw new Error($node->name->name . ' requires explicit generic type arguments', $node->getAttributes());
+        }
+        if ($node instanceof GenericConversion) {
+            return $this->conversion($node->receiver, $node->generic, $node->getAttributes());
+        }
         if ($node instanceof GenericCall) {
-            $contract = $this->contract($node->generic);
             $kind = strtolower($node->generic->name->name);
             $source = $node->args[0]->value ?? null;
             // Array literals are checked statically. Existing values use the
             // same strict conversion and COW fast path as the keyword methods.
             if (($kind === 'list' || $kind === 'dict') && $source !== null && !$source instanceof Expr\Array_) {
-                return new Expr\MethodCall($source, $kind === 'list' ? 'toStdList' : 'toStdDict',
-                    array_slice($contract->args, 1), $node->getAttributes());
+                return $this->conversion($source, $node->generic, $node->getAttributes());
             }
             $call = new Expr\StaticCall(new Name('std'), $node->generic->name, $node->args, $node->getAttributes());
-            $call->setAttribute(self::FACTORY, $contract);
+            $call->setAttribute(self::FACTORY, $this->contract($node->generic));
             return $call;
         }
         if (($node instanceof Node\Param || $node instanceof Node\Stmt\Property) && $node->type instanceof GenericType) {
             $type = $node->type;
             if ($type->result !== null) {
-                if (!$node instanceof Node\Param || $node->byRef || $node->variadic || $node->default !== null || $node->isPromoted()) {
-                    throw new Error('std::func requires a simple callback parameter', $type->getAttributes());
+                if ($node instanceof Node\Stmt\Property) {
+                    // Zend can enforce the Closure class but not the function signature.
+                    $node->type = new FullyQualified('Closure', $type->getAttributes());
+                } else {
+                    if ($node->byRef || $node->variadic || $node->default !== null || $node->isPromoted()) {
+                        throw new Error('std::func requires a simple callback parameter', $type->getAttributes());
+                    }
+                    $node->type = new Node\Identifier('callable', $type->getAttributes());
                 }
-                $node->type = new Node\Identifier('callable', $type->getAttributes());
             } else {
                 $node->type = null;
             }
@@ -79,17 +95,33 @@ final class GenericLowering extends NodeVisitorAbstract
             $type = $node->getReturnType();
             if ($type instanceof GenericType) {
                 if ((!$node instanceof Node\Stmt\Function_ && !$node instanceof Node\Stmt\ClassMethod)
-                    || $type->result !== null || $node->byRef) {
-                    throw new Error('Generic returns require a named function or method returning a container by value', $type->getAttributes());
+                    || $node->byRef) {
+                    throw new Error('Generic returns require a named function or method returning by value', $type->getAttributes());
                 }
                 $attribute = $this->contract($type);
-                $attribute->name = new FullyQualified(self::RETURN_ATTRIBUTE);
+                if ($type->result === null) {
+                    $attribute->name = new FullyQualified(self::RETURN_ATTRIBUTE);
+                }
                 $node->attrGroups[] = new Node\AttributeGroup([$attribute], $type->getAttributes());
                 $storage = in_array(strtolower($type->name->name), ['list', 'dict'], true) ? 'array' : 'mixed';
-                $node->returnType = new Node\Identifier($storage, $type->getAttributes());
+                $node->returnType = new Node\Identifier($type->result ? 'callable' : $storage, $type->getAttributes());
             }
         }
         return null;
+    }
+
+    private function conversion(Expr $source, GenericType $type, array $attributes): Expr\MethodCall
+    {
+        $kind = strtolower($type->name->name);
+        $method = $kind === 'orderedmap' ? 'toStdOrderedMap' : 'toStd' . ucfirst($kind);
+        $attribute = match ($kind) {
+            'func' => self::CLOSURE_CONVERSION,
+            'list', 'dict' => self::ARRAY_CONVERSION,
+            default => self::BOX_CONVERSION,
+        };
+        $call = new Expr\MethodCall($source, $method, [], $attributes);
+        $call->setAttribute($attribute, $this->contract($type));
+        return $call;
     }
 
     private function contract(GenericType $type): Node\Attribute
@@ -98,7 +130,19 @@ final class GenericLowering extends NodeVisitorAbstract
         $kind = strtolower($type->name->name);
         if ($type->result !== null) {
             foreach ([$type->result, ...$type->arguments] as $name) {
-                $args[] = new Arg(new Node\Scalar\String_($name->toCodeString(), $name->getAttributes()));
+                // Keep class names as AST nodes so the PHP library stub resolver
+                // can qualify imports before dropping the file's use statements.
+                $key = strtolower($name->toCodeString());
+                if (isset(FixedWidthType::TYPES[$key])) {
+                    throw new Error("Fixed-width type {$key} is not allowed in std::func", $name->getAttributes());
+                }
+                if (!$name->getAttribute('byRef') && !isset(self::TYPES[$key])
+                    && !in_array($key, ['mixed', 'void', 'never', 'null', 'callable', 'static', 'true', 'false', 'iterable', 'resource'], true)) {
+                    $args[] = new Arg(new Expr\ClassConstFetch($name, 'class', $name->getAttributes()));
+                    continue;
+                }
+                $signatureType = $name->toCodeString() . ($name->getAttribute('byRef') ? '&' : '');
+                $args[] = new Arg(new Node\Scalar\String_($signatureType, $name->getAttributes()));
             }
             $attribute = self::SIGNATURE_ATTRIBUTE;
         } else {
@@ -106,7 +150,8 @@ final class GenericLowering extends NodeVisitorAbstract
             $args[] = new Arg(new Node\Scalar\String_($kind, $type->name->getAttributes()));
             foreach ($type->arguments as $arg) {
                 if ($arg instanceof Name) {
-                    $builtin = $arg->isUnqualified() ? self::TYPES[strtolower($arg->toString())] ?? null : null;
+                    $name = $arg->isUnqualified() ? strtolower($arg->toString()) : '';
+                    $builtin = isset(FixedWidthType::TYPES[$name]) ? ucfirst($name) : (self::TYPES[$name] ?? null);
                     if ($builtin === null && in_array(strtolower($arg->toString()), ['void', 'never', 'null', 'mixed'], true)) {
                         throw new Error('Invalid Std element type ' . $arg->toString(), $arg->getAttributes());
                     }
@@ -116,6 +161,6 @@ final class GenericLowering extends NodeVisitorAbstract
                 $args[] = new Arg($arg, false, false, $arg->getAttributes());
             }
         }
-        return new Node\Attribute(new FullyQualified($attribute), $args, $type->getAttributes());
+        return new Node\Attribute(new FullyQualified($attribute), $args, [self::GENERATED => true] + $type->getAttributes());
     }
 }

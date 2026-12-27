@@ -120,6 +120,9 @@ class Constants
         'pipe',
         'errno', // Linux error code
         'this_', // phpx keywords
+        'vars_',
+        '_typephp_argc',
+        'typephp_result',
         'fake_scope_guard',
     ];
 
@@ -305,6 +308,12 @@ class Constants
             'description' => 'Define a preprocessor macro (repeatable, e.g. -D FOO=bar)',
             'required'    => false,
             'multiple'    => true,
+        ],
+        'tree-shaking' => [
+            'longPrefix'  => 'tree-shaking',
+            'description' => 'Prune unreachable PHP files in an embed executable',
+            'required'    => false,
+            'noValue'     => true,
         ],
         'no-progress' => [
             'longPrefix'  => 'no-progress',

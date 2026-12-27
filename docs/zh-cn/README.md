@@ -14,6 +14,7 @@
 - [编译器命令行](COMPILER_CLI.md)：当前 CLI 参数和项目配置。
 - [编译模式](COMPILATION_MODES.md)：binary、extension、library 模式。
 - [快速入门](QUICKSTART.md)：最小编译流程。
+- [tpi 安装器使用教程](TPI_INSTALLER.md)：从源码一键安装 PHP、PHPX、Swoole、phpy 与 `tpc`。
 - [将 PHP 依赖嵌入可执行文件](EMBEDDED_FILES.md)：`embedded-files` 的发布配置、Composer autoload、构建依赖和缓存规则。
 - [编译期函数](COMPILE_TIME_FUNCTIONS.md)：`std::any()`、`std::ref()`、`std::expected()`、`std::unexpected()` 和关键词方法。
 - [原生类型](NATIVE_TYPES.md)、[高精度类型](HIGH_PRECISION_TYPES.md)、[Std 容器](STD_CONTAINERS.md)。
@@ -26,9 +27,11 @@
 
 ## 架构与维护
 
+- [泛型边界审查](GENERIC_AUDIT.md) 记录已复现的例外、验证层级和待决规则。
 - [泛型容器契约与存储](TYPE_ANNOTATIONS.md)
 - [普通 Std 容器的运行时初始化](STD_CONTAINER_INITIALIZATION.md)
-- [泛型回调签名](STD_FUNC_DESIGN.md)
+- [强类型函数与闭包](STD_FUNC_DESIGN.md)
+- [std::thread 多线程设计](STD_THREAD_DESIGN.md) 介绍 AOT 线程入口、按值传递和 Swoole 共享资源。
 - [后端中立 IR](BACKEND_NEUTRAL_IR.md)
 - [TypePHP WASM 技术方案与实施计划](TYPEPHP_WASM_IMPLEMENTATION_PLAN.md)
 - [构建 TypePHP WASI 程序](WASI_BUILD.md)
@@ -39,9 +42,12 @@
 - [C++ 命名空间、前缀与符号 ABI](CPP_SYMBOL_NAMING.md)：`typephp_`、`php::`、`typephp_<project>` 与用户 callable `php_` 的职责边界和冲突规则。
 - [Zend Object 创建与属性默认值初始化](OBJECT_CREATION.md)：`gen_stub.php` 默认属性表、自定义 `create_object` 的触发条件、执行流程与性能边界。
 - [Native Class Object 设计](NATIVE_CLASS_OBJECT.md) 与 [实现验收矩阵](NATIVE_CLASS_IMPLEMENTATION_AUDIT.md)。
+- [C++ Native Class 字段设计](CXX_NATIVE_CLASS.md)：`#[CxxInclude]` / `#[CxxType]` opaque 字段、常量默认值与 `.stub.php` + `.cpp` 分工（设计稿）。
+- [Native Enum（原生枚举）](NATIVE_ENUM.md)
 - [PHP 8.4 Property Hook 集成设计](PROPERTY_HOOKS.md)：编译期 lowering、Zend Hook 元数据、对象内省及 PHPX ABI 边界。
 - [Interface Property Hook 实现方案](INTERFACE_PROPERTY_HOOKS.md)：接口属性契约、编译期方差检查及 PHP 8.4 抽象 Hook 元数据。
 - [构建速度研究](AOT_BUILD_SPEED_RESEARCH.md)
+- [文件级可达性裁剪设计](FILE_LEVEL_TREE_SHAKING.md) 介绍独立开关、依赖分析和构建隔离。
 - [优化优先级](aot-optimization-priority.md)
 - [高精度类型原地运算优化方案](BIG_NUMBER_INPLACE_OPTIMIZATION_PLAN.md)
 - [GMP 差异](GMP_GAP.md)

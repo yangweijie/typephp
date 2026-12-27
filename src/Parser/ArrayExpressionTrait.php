@@ -37,13 +37,18 @@ trait ArrayExpressionTrait
             || ($type === Type::INT && $this->usesNativeScalarStorage($type)) ? $type : null;
     }
 
+    // The key must not move a conversion, diagnostic or callback across a lookup.
+    private function isComputedArrayIndex(?Expr $key): bool
+    {
+        return $key instanceof Expr\BinaryOp && !$this->isWasiTarget() && !$this->bigintTypes && !$this->decimalTypes
+            && $this->usesNativeScalarStorage(Type::INT) && $this->isPureNativeIntegerExpression($key);
+    }
+
     /** @return array{string, string, bool}|null */
     protected function getDirectArrayDimOperands(NodeAbstract $expr, bool $allowMixed = false): ?array
     {
         if (!$expr instanceof Expr\ArrayDimFetch || $expr->dim === null
             || !$this->isVarExpr($expr->var)
-            || !($this->isVarExpr($expr->dim) || $expr->dim instanceof Node\Scalar\Int_
-                || $expr->dim instanceof Node\Scalar\String_)
             || $this->getTypedArrayAccessDefinition($expr) !== null) {
             return null;
         }
@@ -51,6 +56,13 @@ trait ArrayExpressionTrait
         if ($this->getDirectArrayOperandType($expr->var, $array) !== Type::ARRAY
             && !($allowMixed && $this->isPlainMixedLocal($expr->var, $array))
         ) {
+            return null;
+        }
+        if ($this->isComputedArrayIndex($expr->dim)) {
+            return [$array, $this->parseExpr($expr->dim), false];
+        }
+        if (!$this->isVarExpr($expr->dim) && !$expr->dim instanceof Node\Scalar\Int_
+            && !$expr->dim instanceof Node\Scalar\String_) {
             return null;
         }
         $key = $this->parseIdentifier($expr->dim);
@@ -85,16 +97,21 @@ trait ArrayExpressionTrait
         return $this->mixedDimensionReadArguments($expr);
     }
 
-    /** Only local reads and scalar literals can be passed without changing evaluation order. */
-    private function mixedDimensionReadArguments(Expr\ArrayDimFetch $expr): ?string
-    {
+    /** Only pass stable keys, including pure integer expressions on native arrays. */
+    private function mixedDimensionReadArguments(
+        Expr\ArrayDimFetch $expr,
+        bool $exactStringKey = false,
+        bool $allowMixedKey = false,
+        bool $allowArray = false,
+    ): ?string {
         $dim = $expr->dim;
         if ($dim instanceof Expr\Variable) {
             if (!is_string($dim->name) || $this->isSuperGlobal($dim->name)
                 || $this->context->getMaterializedExpression($dim) !== null) {
                 return null;
             }
-        } elseif (!$dim instanceof Node\Scalar\String_ && !$dim instanceof Node\Scalar\Int_) {
+        } elseif (!$dim instanceof Node\Scalar\String_ && !$dim instanceof Node\Scalar\Int_
+            && !($allowArray && $dim instanceof Expr\BinaryOp)) {
             return null;
         }
         if (!$expr->var instanceof Expr\Variable || !is_string($expr->var->name)
@@ -106,13 +123,26 @@ trait ArrayExpressionTrait
             return null;
         }
         $base = $this->parseIdentifier($expr->var);
-        if (!$this->isPlainMixedLocal($expr->var, $base) || $this->detectTypeOfExpr($expr->var) !== Type::VAR
-            || $this->context->getConstantLiteral($base) !== null) {
+        if ($this->context->getConstantLiteral($base) !== null
+            || $this->context->getMaterializedExpression($expr->var) !== null) {
             return null;
         }
+        if ($dim instanceof Expr\BinaryOp) {
+            return $this->getDirectArrayOperandType($expr->var, $base) === Type::ARRAY && $this->isComputedArrayIndex($dim)
+                ? $base . ', ' . $this->parseExpr($dim) : null;
+        }
         $key = $this->parseIdentifier($dim);
-        if (!in_array($this->getDirectArrayOperandType($dim, $key), [Type::INT, Type::STR], true)) {
+        // Only consumers with an item() fallback can accept the original mixed offset.
+        $mixedKey = $allowMixedKey && $this->isPlainMixedLocal($dim, $key);
+        $mixedBase = $this->isPlainMixedLocal($expr->var, $base) && $this->detectTypeOfExpr($expr->var) === Type::VAR;
+        if (!$mixedBase && !(($mixedKey || $allowArray) && $this->getDirectArrayOperandType($expr->var, $base) === Type::ARRAY)) {
             return null;
+        }
+        if (!$mixedKey && !in_array($this->getDirectArrayOperandType($dim, $key), [Type::INT, Type::STR], true)) {
+            return null;
+        }
+        if ($exactStringKey && $this->isExactStringKey($dim)) {
+            $key = '(' . $key . ').str()';
         }
         return $base . ', ' . $key;
     }
@@ -132,6 +162,111 @@ trait ArrayExpressionTrait
             && $property->setter === null && !$property->isReadonly();
     }
 
+    private function arrayProbeKey(?Expr $dim): ?string
+    {
+        if (!($dim instanceof Node\Scalar\String_ || $dim instanceof Node\Scalar\Int_
+            || ($dim instanceof Expr\Variable && is_string($dim->name) && !$this->isSuperGlobal($dim->name)))
+            || $this->context->getMaterializedExpression($dim) !== null) {
+            return null;
+        }
+        $key = $this->parseIdentifier($dim);
+        if (!in_array($this->getDirectArrayOperandType($dim, $key), [Type::INT, Type::STR], true)
+            && !$this->isPlainMixedLocal($dim, $key)) {
+            return null;
+        }
+        return $this->isExactStringKey($dim) ? '(' . $key . ').str()' : $key;
+    }
+
+    /**
+     * Borrow the key only for a read from a plain array. A missing row field
+     * needs ordinary evaluation. A missing bucket in the outer table is a
+     * successful probe returning undef().
+     * Consume the result in the same full expression as the table.
+     */
+    private function rowLookupProbe(Expr $base, Expr $key, bool $allowLiteral = false): ?string
+    {
+        if ((!$key instanceof Expr\ArrayDimFetch && !$key instanceof Expr\Variable)
+            || !$this->canOptimizeRowBuiltins() || $this->context->getMaterializedExpression($base) !== null
+            || $this->context->getMaterializedExpression($key) !== null) {
+            return null;
+        }
+        $input = null;
+        if (($path = $this->rowFieldPath($key, $input)) !== null) {
+            $offset = 'php::detail::probeDim(' . $input . '.unwrap_ptr(), ' . $path . ')';
+        } elseif (($local = $this->rowLocal($key)) !== null) {
+            $offset = $local . '.unwrap_ptr()';
+        } else {
+            return null;
+        }
+        if ($base instanceof Expr\Variable && is_string($base->name) && !$this->isSuperGlobal($base->name)
+            && $this->getTypedArrayDefinition($base) === null
+            && $this->getDirectArrayOperandType($base, $table = $this->parseIdentifier($base)) === Type::ARRAY) {
+            $table .= '.const_ptr()';
+        } elseif ($allowLiteral && $base instanceof Expr\Array_) {
+            $table = $this->parseCachedArray($base, borrow: true);
+            if ($table === null) {
+                return null;
+            }
+        } else {
+            return null;
+        }
+        // A dynamic string can be a canonical integer key. The raw
+        // zend_string* overload of findDim is for known non-numeric keys.
+        return '[](const zval *base, const zval *key) -> const zval * { '
+            . 'if (UNEXPECTED(!key || !base || Z_TYPE_P(base) != IS_ARRAY)) return nullptr; '
+            . 'auto *table = Z_ARRVAL_P(base); const zval *bucket; zend_ulong index; '
+            . 'if (Z_TYPE_P(key) == IS_LONG) bucket = php::detail::findDim(table, Z_LVAL_P(key)); '
+            . 'else if (Z_TYPE_P(key) == IS_STRING) bucket = ZEND_HANDLE_NUMERIC(Z_STR_P(key), index) '
+            . '? php::detail::findDim(table, static_cast<php::Int>(index)) : php::detail::findDim(table, Z_STR_P(key)); '
+            . 'else return nullptr; if (!bucket) return php::undef(); '
+            . 'if (Z_TYPE_P(bucket) == IS_INDIRECT) return nullptr; ZVAL_DEREF(bucket); return bucket; '
+            . '}(' . $table . ', ' . $offset . ')';
+    }
+
+    private function rowLookupRead(NodeAbstract $read, bool $allowLiteral = false): ?string
+    {
+        if (!$read instanceof Expr\ArrayDimFetch || !$read->dim
+            || $this->context->getMaterializedExpression($read) !== null
+            || $this->getTypedArrayAccessDefinition($read) !== null) {
+            return null;
+        }
+        return $this->rowLookupProbe($read->var, $read->dim, $allowLiteral);
+    }
+
+    private function rowLookupPresence(NodeAbstract $read, bool $empty, string $fallback): string
+    {
+        if (($lookup = $this->rowLookupRead($read)) === null) {
+            return $fallback;
+        }
+        $miss = $empty ? '!slot || Z_TYPE_P(slot) == IS_OBJECT' : '!slot';
+        $test = $empty ? '!zend_is_true(slot)' : 'Z_TYPE_P(slot) > IS_NULL';
+        return '[](const zval *slot, auto fallback) { if (UNEXPECTED(' . $miss . ')) return fallback(); '
+            . 'return ' . $test . '; }(' . $lookup . ', [&]() { return ' . $fallback . '; })';
+    }
+
+    /** Consume the bucket before evaluating another operand or committing the sum. */
+    private function integerLookupTerm(Expr $term): ?string
+    {
+        $coalesce = $term instanceof Expr\BinaryOp\Coalesce;
+        if ($this->context->getMaterializedExpression($term) !== null
+            || ($lookup = $this->rowLookupRead($coalesce ? $term->left : $term, true)) === null) {
+            return null;
+        }
+        if (!$coalesce) {
+            return 'typephp_integer_dim(' . $lookup . ')';
+        }
+        if ($term->right instanceof Node\Scalar\Int_ && $this->isNativeIntegerValue($term->right)) {
+            return 'typephp_integer_dim(' . $lookup . ', {' . $this->parseIdentifier($term->right) . ', true})';
+        }
+        if ($term->right instanceof Expr\ArrayDimFetch
+            && ($fallback = $this->integerDimensionTerm($term->right, true)) !== null) {
+            return '[](const zval *slot, auto otherwise) { return slot && Z_TYPE_P(slot) <= IS_NULL '
+                . '? otherwise() : typephp_integer_dim(slot); }(' . $lookup
+                . ', [&]() { return typephp_integer_dim(' . $fallback[0] . '); })';
+        }
+        return null;
+    }
+
     /**
      * A non-array at any depth must be able to replay the entire operation
      * chain without evaluating a key twice.
@@ -141,17 +276,26 @@ trait ArrayExpressionTrait
         if ($this->isWasiTarget() || !$expr instanceof Expr\ArrayDimFetch) {
             return null;
         }
+        if ($expr->dim instanceof Expr\BinaryOp) {
+            return $this->mixedDimensionReadArguments($expr, allowArray: true);
+        }
         // With a single direct array receiver only the key can invoke user
-        // code. Snapshot the property once, even on a probe miss.
-        if ($expr->dim instanceof Expr\PropertyFetch && $expr->var instanceof Expr\Variable
+        // code. Snapshot the field once, even on a probe miss.
+        if (($expr->dim instanceof Expr\PropertyFetch
+                || ($expr->dim instanceof Expr\ArrayDimFetch && $this->canOptimizeRowBuiltins()))
+            && $expr->var instanceof Expr\Variable
             && is_string($expr->var->name) && !$this->isSuperGlobal($expr->var->name)
             && $this->context->getMaterializedExpression($expr) === null
             && $this->context->getMaterializedExpression($expr->var) === null
             && $this->getTypedArrayAccessDefinition($expr) === null) {
             $root = $this->parseIdentifier($expr->var);
-            if ($this->getDirectArrayOperandType($expr->var, $root) === Type::ARRAY
-                && ($key = $this->propertyProbeArguments($expr->dim)) !== null) {
-                return $root . ', typephp_copy_property(' . $key . ')';
+            if ($this->getDirectArrayOperandType($expr->var, $root) === Type::ARRAY) {
+                if (($key = $this->propertyProbeArguments($expr->dim)) !== null) {
+                    return $root . ', typephp_copy_property(' . $key . ')';
+                }
+                if (($key = $this->copyDimensionValue($expr->dim)) !== null) {
+                    return $root . ', ' . $key;
+                }
             }
         }
         $keys = [];
@@ -160,19 +304,11 @@ trait ArrayExpressionTrait
             if (count($keys) >= 16 || $this->context->getMaterializedExpression($expr) !== null) {
                 return null;
             }
-            $dim = $expr->dim;
-            if (!($dim instanceof Node\Scalar\String_ || $dim instanceof Node\Scalar\Int_
-                || ($dim instanceof Expr\Variable && is_string($dim->name)))
-                || $this->getTypedArrayAccessDefinition($expr) !== null
-            ) {
+            if ($this->getTypedArrayAccessDefinition($expr) !== null
+                || ($key = $this->arrayProbeKey($expr->dim)) === null) {
                 return null;
             }
-            $key = $this->parseIdentifier($dim);
-            if (!in_array($this->getDirectArrayOperandType($dim, $key), [Type::INT, Type::STR], true)
-                && !$this->isPlainMixedLocal($dim, $key)) {
-                return null;
-            }
-            $keys[] = $this->isExactStringKey($dim) ? '(' . $key . ').str()' : $key;
+            $keys[] = $key;
             $expr = $expr->var;
         }
         if ($this->isPlainArrayProperty($expr)) {
@@ -191,19 +327,106 @@ trait ArrayExpressionTrait
         return $root . ', ' . implode(', ', array_reverse($keys));
     }
 
+    /**
+     * Probe $row['field'][$i] or $row[0][$i] without invoking ArrayAccess. Only a real string
+     * can skip the original nested read, including its missing-key semantics.
+     */
+    private function rowByteProbe(NodeAbstract $read, string $body, string $fallback, string $type = Type::BOOL): ?string
+    {
+        $input = null;
+        if (!$read instanceof Expr\ArrayDimFetch || !$read->var instanceof Expr\ArrayDimFetch
+            || !$read->dim || !$this->canOptimizeRowBuiltins() || !$this->isSimpleIntegerOperand($read->dim)
+            || $this->context->getMaterializedExpression($read) !== null
+            || $this->getTypedArrayAccessDefinition($read) !== null
+            || ($key = $this->rowFieldKey($read->var, $input)) === null) {
+            return null;
+        }
+        $parameter = $read->var->dim instanceof Node\Scalar\Int_ ? 'const auto &key' : 'zend_string *key';
+        return '[&](php::Var &base, ' . $parameter . ', php::Int offset) -> ' . $type . ' { '
+            . 'const auto *field = php::detail::probeDim(base.unwrap_ptr(), key); '
+            . 'if (field && Z_TYPE_P(field) == IS_STRING) { '
+            . 'const auto i = php::String::normalizeOffset(offset, Z_STRLEN_P(field)); ' . $body . ' } '
+            . 'return ' . $fallback . '; }(' . $input . ', ' . $key . ', ' . $this->parseExpr($read->dim) . ')';
+    }
+
+    /** Restore the original PHP key type for an ordinary byte read on a probe miss. */
+    private function rowByteRead(Expr\ArrayDimFetch $field): string
+    {
+        $key = $field->dim instanceof Node\Scalar\Int_ ? 'key' : 'php::Str(key)';
+        return 'typephp_copy_nested_dim(offset, base, ' . $key . ')';
+    }
+
+    /** @return array{string, string}|null A stable local and a pure integer offset. */
+    protected function mixedStringOffsetOperands(Expr\ArrayDimFetch $read): ?array
+    {
+        if ($this->isWasiTarget() || $this->isNanoMode() || !$this->usesNativeScalarStorage(Type::INT)
+            || !$read->var instanceof Expr\Variable || !$read->dim || !$this->isSimpleIntegerOperand($read->dim)
+            || $this->context->getMaterializedExpression($read) !== null
+            || $this->getTypedArrayAccessDefinition($read) !== null || $this->getLiteralArrayElement($read) !== null
+            || $this->detectDeclaredClassOfExpr($read->var) !== ''
+            || ($input = $this->mixedReadValue($read->var)) === null) {
+            return null;
+        }
+        return [$input, $this->parseExpr($read->dim)];
+    }
+
+    protected function mixedStringOffsetTest(Expr\ArrayDimFetch $read, ?Node\Scalar\String_ $literal = null): ?string
+    {
+        if ($read->var instanceof Expr\ArrayDimFetch) {
+            if ($literal === null) {
+                return $this->rowByteProbe($read, 'return i >= 0;', 'typephp_isset_dim(base, key, offset)');
+            }
+            if (strlen($literal->value) !== 1 || $this->context->getMaterializedExpression($literal) !== null) {
+                return null;
+            }
+            return $this->rowByteProbe($read,
+                'if (i >= 0) return static_cast<unsigned char>(Z_STRVAL_P(field)[i]) == ' . ord($literal->value) . ';',
+                'php::sameString(' . $this->rowByteRead($read->var) . ', '
+                . $this->parseIdentifier($literal) . ')');
+        }
+        if (($literal !== null && strlen($literal->value) !== 1)
+            || ($operands = $this->mixedStringOffsetOperands($read)) === null) {
+            return null;
+        }
+        [$input, $offset] = $operands;
+        $body = '[](php::Var &input, php::Int offset) -> bool { if (input.isString()) { '
+            . 'const auto *s = Z_STR_P(input.unwrap_ptr()); const auto i = php::String::normalizeOffset(offset, ZSTR_LEN(s)); ';
+        if ($literal === null) {
+            $body .= 'return i >= 0; } return typephp_isset_dim(input, offset);';
+        } else {
+            // Out-of-range reads must retain the ordinary diagnostics. A zero
+            // byte is a real character and must not match a missing offset.
+            $body .= 'if (i >= 0) return static_cast<unsigned char>(ZSTR_VAL(s)[i]) == '
+                . ord($literal->value) . '; zend_error(E_WARNING, "Uninitialized string offset " ZEND_LONG_FMT, offset); '
+                . 'php::throwErrorIfOccurred(); return false; } return php::sameString(typephp_read_dim(input, offset), '
+                . $this->parseIdentifier($literal) . ');';
+        }
+        return $body . ' }(' . $input . ', ' . $offset . ')';
+    }
+
     protected function parseDirectArrayPresence(NodeAbstract $expr, bool $getValue, ?string $result = null): ?string
     {
         $operands = $this->getDirectArrayDimOperands($expr);
         if ($operands === null) {
+            if (!$getValue && $expr instanceof Expr\ArrayDimFetch
+                && ($test = $this->mixedStringOffsetTest($expr)) !== null) {
+                return $test;
+            }
             $args = $this->getArrayProbeArguments($expr);
             if ($args === null) {
                 return null;
             }
             if (!$getValue) {
-                return 'typephp_isset_dim(' . $args . ')';
+                return $this->rowLookupPresence($expr, false, 'typephp_isset_dim(' . $args . ')');
             }
             $result ??= $this->addTmpVar(Type::VAR);
             $expr->setAttribute('chainOpResult', $result);
+            if (($byte = $this->rowByteProbe($expr,
+                'if (i < 0) { ' . $result . ' = nullptr; return false; } '
+                . $result . ' = php::Str(ZSTR_CHAR(static_cast<unsigned char>(Z_STRVAL_P(field)[i]))); return true;',
+                'typephp_fetch_dim(' . $result . ', base, key, offset)')) !== null) {
+                return $byte;
+            }
             return 'typephp_fetch_dim(' . $result . ', ' . $args . ')';
         }
         [$array, $key, $exactStringKey] = $operands;
@@ -302,6 +525,11 @@ trait ArrayExpressionTrait
 
     protected function parseArray(Expr\Array_ $node): string
     {
+        return $this->parseCachedArray($node, borrow: false) ?? $this->parseUncachedArray($node);
+    }
+
+    private function parseCachedArray(Expr\Array_ $node, bool $borrow): ?string
+    {
         $node->setAttribute('aotLiteralArrayCache', false);
         $bindings = [];
         if (!$this->loweringLiteralArrayTemplate && !$this->bigintTypes && !$this->decimalTypes
@@ -326,6 +554,14 @@ trait ArrayExpressionTrait
             }
             $node->setAttribute(self::ATTR_LOWERED_TYPE, Type::ARRAY);
             $node->setAttribute('aotLiteralArrayCache', true);
+            if ($borrow) {
+                // Only a callback-free probe can borrow the request template.
+                // Before RINIT, let ordinary evaluation create its own array.
+                return '([]() -> const zval * { auto *slot = get_literal_array(' . $id . '); '
+                    . 'if (UNEXPECTED(!slot)) return nullptr; if (UNEXPECTED(!slot->isArray())) { '
+                    . '*slot = []() -> php::Array {' . PHP_EOL . $initializer . PHP_EOL . '}(); } '
+                    . 'return slot->unwrap_ptr(); }())';
+            }
             // The request cache owns the template. Each use receives an Array
             // value, so mutations detach through Zend's ordinary COW rules.
             // MINIT/default helpers can run before RINIT and use a fresh value.
@@ -335,7 +571,7 @@ trait ArrayExpressionTrait
                 . ' if (UNEXPECTED(!slot->isArray())) { *slot = make(); }'
                 . ' return php::Array(*slot); }())';
         }
-        return $this->parseUncachedArray($node);
+        return null;
     }
 
     /** @param list<string> $bindings Resolved constants in evaluation order. */
@@ -394,22 +630,34 @@ trait ArrayExpressionTrait
     private function predictedArrayCapacity(Expr\Array_ $node): ?string
     {
         $hint = $node->getAttribute('aotArrayCapacityHint');
-        if (!is_array($hint) || $this->bigintTypes || $this->decimalTypes || $this->inGeneratorBody) {
+        if (!is_array($hint)) {
             return null;
         }
         $target = $this->escapeVarName($hint['target']);
-        if ($this->hasScopeGlobalVar($target) || $this->hasStaticVar($target)
-            || ($this->hasVar($target) && $this->getRawVarType($target) !== Type::ARRAY)
+        if (($this->hasVar($target) && $this->getRawVarType($target) !== Type::ARRAY)
             || $this->context->getTypedArrayContract($target) !== null) {
+            return null;
+        }
+        $capacity = $this->loopCapacity($hint);
+        return $capacity === null ? null : 'php::Array::withCapacityHint(' . $capacity . ')';
+    }
+
+    private function loopCapacity(array $hint): ?string
+    {
+        $target = $this->escapeVarName($hint['target']);
+        if ($this->bigintTypes || $this->decimalTypes || $this->inGeneratorBody
+            || $this->hasScopeGlobalVar($target) || $this->hasStaticVar($target)) {
             return null;
         }
         if ($hint['kind'] === 'foreach') {
             $source = $this->escapeVarName($hint['source']);
-            if (!$this->hasVar($source) || $this->getRawVarType($source) !== Type::ARRAY
-                || $this->hasScopeGlobalVar($source) || $this->hasStaticVar($source)) {
+            if (!$this->hasVar($source) || $this->hasScopeGlobalVar($source) || $this->hasStaticVar($source)) {
                 return null;
             }
-            return 'php::Array::withCapacityHint(' . $source . '.count())';
+            if ($this->isStdContainer($source)) {
+                return $this->stdContainerRef($source) . '.size()';
+            }
+            return $this->getRawVarType($source) === Type::ARRAY ? $source . '.count()' : null;
         }
         $counter = $this->escapeVarName($hint['counter']);
         if ($this->hasArgument($counter) || $this->hasScopeGlobalVar($counter) || $this->hasStaticVar($counter)
@@ -418,7 +666,7 @@ trait ArrayExpressionTrait
         }
         if (is_int($hint['bound'])) {
             return $hint['bound'] > 8 && $hint['bound'] <= 1048576
-                ? 'php::Array::withCapacityHint(' . $hint['bound'] . 'L)' : null;
+                ? $hint['bound'] . 'L' : null;
         }
         $bound = $this->escapeVarName($hint['bound']);
         if (!$this->usesNativeScalarStorage(Type::INT) || !$this->hasVar($bound)
@@ -426,7 +674,7 @@ trait ArrayExpressionTrait
             || $this->hasScopeGlobalVar($bound) || $this->hasStaticVar($bound)) {
             return null;
         }
-        return 'php::Array::withCapacityHint(' . $bound . ')';
+        return $bound;
     }
 
     private function parseUncachedArray(Expr\Array_ $node): string
@@ -444,7 +692,20 @@ trait ArrayExpressionTrait
         $hasVarKey = false;
         $hasNextInsert = false;
         $hasReference = false;
-        foreach ($items as $item) {
+        $packedIntegers = !$this->loweringLiteralArrayTemplate && !$this->isWasiTarget()
+            && count($items) <= 32 && $this->usesNativeScalarStorage(Type::INT);
+        $lastEffect = 0;
+        foreach ($items as $index => $item) {
+            $packedIntegers = $packedIntegers && !$item->key && !$item->unpack && !$item->byRef
+                && $this->isPureNativeIntegerExpression($item->value);
+            // A later operand can force an ordered snapshot. Preserve the
+            // same owning Box that an inline array element would receive.
+            if (!$item->unpack && !$item->byRef) {
+                $this->retainStdBoxValue($item->value);
+            }
+            if ($this->shouldMaterializeOrderedOperand($item->value)) {
+                $lastEffect = $index;
+            }
             $valueClass = $this->detectClassOfExpr($item->value);
             if ($this->isNativeObjectClass($valueClass)) {
                 $this->fatalError($item->value, 'Native objects cannot be stored in PHP arrays');
@@ -474,7 +735,21 @@ trait ArrayExpressionTrait
             return $this->parseArrayMixed($node);
         }
 
+        // Dynamic packed integers need neither a Variant per item nor a
+        // second copy from an initializer list. Bound temporary stack storage.
+        if ($packedIntegers) {
+            $values = [];
+            foreach ($items as $item) {
+                $this->assertExprCanBeUsedAsValue($item->value, 'array value');
+                $values[] = $this->parseExprAsValue($item->value);
+            }
+            $node->setAttribute(self::ATTR_LOWERED_TYPE, Type::ARRAY);
+            $node->setAttribute(self::ATTR_OWNED_RESULT, true);
+            return 'php::detail::arrayFromIntegers({' . implode(', ', $values) . '})';
+        }
+
         $captureStringValues = $hasStrKey && !$hasIntKey && !$this->loweringLiteralArrayTemplate;
+        $exactKeys = true;
         $keys = [];
         foreach ($items as $item) {
             if (!$item->key instanceof Node\Scalar\String_ || isset($keys[$item->key->value])) {
@@ -482,22 +757,15 @@ trait ArrayExpressionTrait
                 break;
             }
             $keys[$item->key->value] = true;
+            $exactKeys = $exactKeys && $this->isExactStringKey($item->key);
         }
-        // A braced list sequences simple dimension reads and owns each
-        // snapshot before the next read (including overloaded offsets).
-        $dimensions = [];
-        if ($captureStringValues) {
-            foreach ($items as $item) {
-                $copy = $this->copyDimensionValue($item->value);
-                if ($copy === null) {
-                    $dimensions = [];
-                    break;
-                }
-                $dimensions[] = $copy;
-            }
-        }
+        // A packed initializer also evaluates left to right. The field
+        // helpers already own each read before the next one can run PHP.
+        $packedFields = !$hasKey && $lastEffect > 0 && !$this->loweringLiteralArrayTemplate
+            && !$this->isWasiTarget() && count($items) <= 16;
+        $reads = $captureStringValues || $packedFields ? $this->arrayLiteralFieldReads($items) : [];
         $keyBindings = [];
-        $list = $this->withIndentedBlock(function () use ($items, $captureStringValues, $dimensions, &$keyBindings): array {
+        $list = $this->withIndentedBlock(function () use ($items, $captureStringValues, $reads, $lastEffect, &$keyBindings): array {
             $list = [];
             foreach ($items as $index => $item) {
                 $this->assertExprCanBeUsedAsValue($item->value, 'array value');
@@ -507,8 +775,14 @@ trait ArrayExpressionTrait
                 // `[mutate($value), $value]`. C++ initializer ordering alone is
                 // insufficient when the commit is otherwise queued for the end
                 // of the containing PHP statement.
-                $value = $dimensions[$index]
-                    ?? $this->materializeRefReturnAsValue($item->value, $this->parseOrderedOperand($item->value, false));
+                // A later item may emit a pre-statement that changes an earlier
+                // read (including an async receiver, method name or argument).
+                $snapshot = $index < $lastEffect && !$this->isHoistSafeDeclarationInitializer($item->value);
+                $value = $reads[$index] ?? $this->materializeRefReturnAsValue(
+                    $item->value,
+                    $this->parseOrderedOperand($item->value, false, $snapshot,
+                        inlineValue: !$item->key && count($items) === 1 && $item->value instanceof Expr\BinaryOp\Concat),
+                );
                 if ($item->key) {
                     $this->assertExprCanBeUsedAsValue($item->key, 'array key');
                     $key = $this->parseArrayKey($item->key, $captureStringValues);
@@ -528,7 +802,13 @@ trait ArrayExpressionTrait
         });
 
         if ($captureStringValues) {
-            return $this->formatCapturedStringArray($keyBindings, $list);
+            $node->setAttribute(self::ATTR_LOWERED_TYPE, Type::ARRAY);
+            $node->setAttribute(self::ATTR_OWNED_RESULT, true);
+            return $this->formatCapturedStringArray($keyBindings, $list, $exactKeys);
+        }
+        if ($packedFields && $reads) {
+            $node->setAttribute(self::ATTR_LOWERED_TYPE, Type::ARRAY);
+            $node->setAttribute(self::ATTR_OWNED_RESULT, true);
         }
         return Type::ARRAY . '{' . PHP_EOL .
             implode(', ' . PHP_EOL, $list) . PHP_EOL .
@@ -537,14 +817,46 @@ trait ArrayExpressionTrait
     }
 
     /**
+     * A braced initializer snapshots each field before the next getter or
+     * offsetGet runs. A sibling with pre-statements would break that order.
+     *
+     * @param list<Node\ArrayItem> $items
+     * @return array<int, string>
+     */
+    private function arrayLiteralFieldReads(array $items): array
+    {
+        $reads = [];
+        $properties = [];
+        foreach ($items as $index => $item) {
+            $value = $item->value;
+            if ($value instanceof Node\Scalar\String_ || $value instanceof Node\Scalar\Int_
+                || $value instanceof Node\Scalar\Float_ || $this->isScalarBool($value) || $this->isNull($value)) {
+                continue;
+            }
+            if ($this->propertyProbeReceiver($value) !== null) {
+                $properties[$index] = $value;
+            } elseif (($copy = $this->copyDimensionValue($value)) !== null) {
+                $reads[$index] = $copy;
+            } else {
+                return [];
+            }
+        }
+        // Allocate cache slots only after all siblings have qualified.
+        foreach ($properties as $index => $property) {
+            $reads[$index] = 'typephp_copy_property(' . $this->propertyProbeArguments($property) . ')';
+        }
+        return $reads;
+    }
+
+    /**
      * @param list<string> $keys
      * @param list<string> $entries
      */
-    private function formatCapturedStringArray(array $keys, array $entries): string
+    private function formatCapturedStringArray(array $keys, array $entries, bool $exactKeys): string
     {
         $name = $this->newArrayLiteralStorageName();
         return '([&]() -> php::Array {' . PHP_EOL
-            . $this->withIndentedBlock(function () use ($keys, $entries, $name): string {
+            . $this->withIndentedBlock(function () use ($keys, $entries, $name, $exactKeys): string {
                 $code = '';
                 // Reference binding extends inline/Nano String-key temporaries
                 // while pool literals stay borrowed without refcount churn.
@@ -557,8 +869,9 @@ trait ArrayExpressionTrait
                 $code .= $this->withIndentedBlock(fn(): string => implode(', ' . PHP_EOL,
                     array_map(fn(string $entry): string => $this->getIndent() . ltrim($entry), $entries)) . PHP_EOL);
                 $code .= $this->getIndent() . '};' . PHP_EOL;
-                return $code . $this->getIndent() . 'return php::detail::arrayFromStringEntries('
-                    . $name . ', ' . count($entries) . ');' . PHP_EOL;
+                $builder = $exactKeys ? 'arrayFromUniqueStringEntries(' . $name . ')'
+                    : 'arrayFromStringEntries(' . $name . ', ' . count($entries) . ')';
+                return $code . $this->getIndent() . 'return php::detail::' . $builder . ';' . PHP_EOL;
             }) . $this->getIndent() . '}())';
     }
 
@@ -620,6 +933,9 @@ trait ArrayExpressionTrait
             return $this->parsePropertyFetchUpdate($expr);
         }
 
+        if ($expr instanceof Expr\StaticPropertyFetch) {
+            return $this->parseStaticPropertyFetch($expr);
+        }
         if ($expr instanceof Expr\NullsafePropertyFetch) {
             return $this->parseNullsafePropertyFetchUpdate($expr);
         }
@@ -768,6 +1084,12 @@ trait ArrayExpressionTrait
 
     private function parseArrayDimFetchValue(Expr\ArrayDimFetch $node): string
     {
+        if (($access = $this->temporaryContainerAccess($node)) !== null) {
+            if ($this->isArrayDimFetchUpdate($node) || count($access[2]) !== count($access[1]['dimensions'] ?? [1])) {
+                $this->fatalError($node, 'Bind the returned container to a local before modifying it or taking a row');
+            }
+            return $this->withTemporaryContainer($access, fn(string $ref) => $this->temporaryElement($ref, $access[2]));
+        }
         if ($this->getTypedArrayAccessDefinition($node) !== null) {
             if ($this->isArrayDimFetchUpdate($node)) {
                 $this->fatalError($node, 'Typed array writes must use checked element assignment');
@@ -800,6 +1122,7 @@ trait ArrayExpressionTrait
         }
 
         if ($write) {
+            $this->assertStringOffsetWritable($node);
             $this->declareArrayWriteRoot($node);
         }
         $isGlobals = $this->isVarExpr($node->var) && $node->var->name === 'GLOBALS';
@@ -828,6 +1151,10 @@ trait ArrayExpressionTrait
             }
         } else {
             $dim = $this->parseIdentifier($node->dim);
+            if ($write && $node->getAttribute('aotReferenceSlot') && $this->isVarExpr($node->var)
+                && in_array($this->getVarType($var), [Type::ARRAY, Type::VAR, Type::REF], true)) {
+                return 'typephp_array_reference_slot(' . $var . ', ' . $dim . ')';
+            }
             // Only fixed local variables and parameters are emitted as
             // php::Array or php::Str. Globals/statics, properties, and call
             // expressions may carry the same PHP type while their C++ storage
@@ -840,6 +1167,13 @@ trait ArrayExpressionTrait
             if (!$write && $fixedReceiver) {
                 $receiverType = $this->detectTypeOfExpr($node->var);
                 $dimType = $this->detectTypeOfExpr($node->dim);
+                if ($receiverType === Type::OBJECT && $dimType === Type::OBJECT
+                    && !$this->isWasiTarget() && !$this->isNanoMode()
+                    && $this->isPureCompositionValue($node->var, Type::OBJECT)
+                    && $this->isPureCompositionValue($node->dim, Type::OBJECT)
+                    && strcasecmp($this->detectClassOfExpr($node->var), 'WeakMap') === 0) {
+                    return $var . '.offsetGet(' . $dim . ')';
+                }
                 if ($receiverType === Type::STR) {
                     $offset = $dimType === Type::INT ? $dim : 'php::toInt(' . $dim . ')';
                     if ($node->getAttribute('aotOrdStringOffset', false)
@@ -897,7 +1231,7 @@ trait ArrayExpressionTrait
     {
         $tmpVar = $this->genTmpVarName();
         $this->addLocalVar($tmpVar, Type::ARRAY);
-        // Release the temporary variable to avoid array copies when the array is modified
+        // A previous iteration may have exited before finishing the literal.
         $this->addBeforeStmtLine($this->getIndent() . $tmpVar . '.clean();');
 
         $items = $node->items;
@@ -941,6 +1275,9 @@ trait ArrayExpressionTrait
             }
         }
 
+        // The consumer owns its snapshot. Keeping the builder alive would
+        // retain objects and force a copy on the consumer's first write.
+        $this->scheduleTemporaryCleanup($tmpVar);
         return $tmpVar;
     }
 }

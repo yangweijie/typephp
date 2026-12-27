@@ -18,7 +18,9 @@ use PhpParser\NodeAbstract;
 use PhpParser\Parser;
 use PhpParser\PhpVersion;
 use PhpParser\PrettyPrinter;
+use TypePhp\Analysis\ArrayCapacityAnalyzer;
 use TypePhp\Analysis\CompilationStatistics;
+use TypePhp\Analysis\LocalMapAnalyzer;
 use TypePhp\Analysis\MethodDispatchAnalysis;
 use TypePhp\Backend\CompilerBackend;
 use TypePhp\Backend\CompilerFactory;
@@ -53,12 +55,14 @@ use TypePhp\Generator\PlaceHolderGenerator;
 use TypePhp\Generator\PropertyPromotion;
 use TypePhp\Generator\StringLiteralGenerator;
 use TypePhp\Generator\Symbol;
+use TypePhp\Generator\ThreadGenerator;
 use TypePhp\Generator\TypeCheckGenerator;
 use TypePhp\Generator\Utils;
 use TypePhp\Immutable\ImmutableSupportTrait;
 use TypePhp\Metadata\Constants;
 use TypePhp\NativeClass\NativeClassSupportTrait;
 use TypePhp\NativeClass\NativeGlobalTypeResolver;
+use TypePhp\NativeEnum\NativeEnumTrait;
 use TypePhp\Optimizer\FuncCallOptimizer;
 use TypePhp\Optimizer\BinaryFormatOptimizer;
 use TypePhp\Optimizer\BuiltinContextOptimizer;
@@ -106,6 +110,7 @@ use TypePhp\Resolver\PropertyAccessResolver;
 use TypePhp\Resolver\PropertyAccessResult;
 use TypePhp\Resolver\Reflection;
 use TypePhp\Symbol\SymbolRepository;
+use TypePhp\Syntax\GenericLowering;
 use TypePhp\Syntax\ParserFactory;
 use TypePhp\TypeSystem\CompositeTypeCheckerTrait;
 use TypePhp\TypeSystem\CompoundTypeDeclarationValidationTrait;
@@ -147,6 +152,7 @@ abstract class CompilerBase implements PropertyAccessContext
     use CompilationStateTrait;
     use NativeTypeCompatibilityTrait;
     use NativeClassSupportTrait;
+    use NativeEnumTrait;
     use ImmutableSupportTrait;
     use \TypePhp\Parser\TypedArrayTrait;
     use NativeBuildConfigurationTrait;
@@ -161,6 +167,7 @@ abstract class CompilerBase implements PropertyAccessContext
     use AnonClassGenerator;
     use CallArgumentGenerator;
     use ClosureGenerator;
+    use ThreadGenerator;
     use FiberGenerator;
     use PlaceHolderGenerator;
     use ParameterCountCheckGenerator;
@@ -503,6 +510,9 @@ abstract class CompilerBase implements PropertyAccessContext
     protected array $preparedFileAsts = [];
     /** @var array<string, true> Required TypePHP async runtime components. */
     protected array $asyncComponents = [];
+    protected bool $usesThreads = false;
+    /** @var array<string, list<string>> */
+    protected array $threadEntries = [];
     protected bool $traitDeclarationsComposed = false;
     protected bool $declarationExpressionsFinalized = false;
     protected bool $methodOverrideFlagsFinalized = false;
@@ -1135,20 +1145,30 @@ abstract class CompilerBase implements PropertyAccessContext
             dump($expr);
         }
         if ($expr instanceof Expr\BinaryOp) {
+            if ($this->nativeEnumDeclarations && ($expr instanceof Expr\BinaryOp\Equal || $expr instanceof Expr\BinaryOp\NotEqual)
+                && $this->isNativeEnumComparison($expr)) {
+                return $expr instanceof Expr\BinaryOp\Equal
+                    ? $this->parseBinaryOpIdentical($expr) : $this->parseBinaryOpNotIdentical($expr);
+            }
             $this->assertNativeObjectBinaryOperatorSupported($expr);
         }
         if ($expr instanceof Variable) {
             $varName = $this->parseIdentifier($expr);
             $this->requireVar($expr, $varName);
+            $this->assertCallbackCanEnterZend($expr);
             if ($this->isStdContainer($varName)) {
                 $this->assertStdContainerDoesNotEscapeNativeObjects($expr, $varName);
-                return $varName . '_ref';
+                return $expr->getAttribute('owningStdBox') ? $varName : $varName . '_ref';
             }
             // $GLOBALS is an INDIRECT to &EG(symbol_table), whose refcount
             // MUST NOT be directly manipulated. Create a separated copy.
             return $varName === 'GLOBALS' ? 'php::globalsArray()' : $varName;
         }
 
+        if ($expr instanceof Expr\CallLike && $this->nativeClassDeclarations !== []
+            && $this->isNativeCallback($this->resolveCalledFunctionDef($expr)?->callbackReturn)) {
+            $this->fatalError($expr, 'Native callbacks cannot cross a Zend boundary');
+        }
         $code = match (true) {
             $expr instanceof Expr\Isset_ => $this->parseIsset($expr),
             $expr instanceof Expr\Empty_ => $this->parseEmpty($expr),
@@ -1195,7 +1215,8 @@ abstract class CompilerBase implements PropertyAccessContext
             $expr instanceof Expr\BinaryOp\Minus => $this->parseBinaryOpMinus($expr),
             $expr instanceof Expr\Array_ => $this->parseArray($expr),
             $expr instanceof Expr\ArrayDimFetch => $this->parseArrayDimFetch($expr),
-            $expr instanceof Expr\PropertyFetch => $this->parsePropertyFetch($expr),
+            $expr instanceof Expr\PropertyFetch,
+            $expr instanceof Expr\StaticPropertyFetch => $this->parsePropertyValue($expr),
             $expr instanceof Expr\NullsafePropertyFetch => $this->parseNullsafePropertyFetch($expr),
             $expr instanceof Expr\NullsafeMethodCall => $this->parseNullsafeMethodCall($expr),
             $expr instanceof Expr\BinaryOp\ShiftLeft => $this->parseBinaryOpShiftLeft($expr),
@@ -1212,7 +1233,6 @@ abstract class CompilerBase implements PropertyAccessContext
             $expr instanceof Expr\FuncCall => $this->parseFuncCall($expr),
             $expr instanceof Expr\MethodCall => $this->parseMethodCall($expr),
             $expr instanceof Expr\StaticCall => $this->parseStaticCall($expr),
-            $expr instanceof Expr\StaticPropertyFetch => $this->parseStaticPropertyFetch($expr),
             $expr instanceof Expr\ClassConstFetch => $this->parseClassConstFetch($expr),
             $expr instanceof Expr\Include_ => $this->parseInclude($expr),
             $expr instanceof Expr\Eval_ => $this->parseEval($expr),
@@ -1360,7 +1380,7 @@ abstract class CompilerBase implements PropertyAccessContext
         // Derive the driver requirement from the prepared AST on both fresh
         // and cached builds. Explicit dependencies keep their order and spelling.
         $dependencies = $this->extensionDependencies;
-        if ($this->asyncComponents !== []) {
+        if ($this->usesThreads || $this->asyncComponents !== []) {
             foreach ($dependencies as $extension) {
                 if (strcasecmp($extension, 'swoole') === 0) {
                     return $dependencies;
@@ -1657,6 +1677,7 @@ abstract class CompilerBase implements PropertyAccessContext
     protected function assertExprCanBeUsedAsValue(NodeAbstract $expr, string $context = 'value'): void
     {
         if ($this->isVarExpr($expr)) {
+            $this->assertCallbackCanEnterZend($expr);
             $this->assertStdContainerDoesNotEscapeNativeObjects(
                 $expr,
                 $this->parseIdentifier($expr),
@@ -2364,12 +2385,15 @@ abstract class CompilerBase implements PropertyAccessContext
     protected function getTemporaryCleanup(string $temporary): string
     {
         return $this->isNativeObjectVar($temporary)
-            ? $temporary . ' = nullptr;'
+            ? $temporary . ' = ' . $this->nativeNull($this->getNativeObjectVarClass($temporary)) . ';'
             : $temporary . '.unset();';
     }
 
     protected function scheduleTemporaryCleanup(string $temporary): void
     {
+        if ($this->isNativeEnum($this->getNativeObjectVarClass($temporary))) {
+            return;
+        }
         if ($this->isNativeObjectVar($temporary)
             || in_array($this->getRawVarType($temporary), [Type::VAR, Type::STR, Type::ARRAY, Type::OBJECT, Type::REF], true)
         ) {
@@ -2459,21 +2483,29 @@ abstract class CompilerBase implements PropertyAccessContext
     protected function genConditionWithCapturedStmts(NodeAbstract $cond, string $openPrefix): string
     {
         $this->assertExprCanBeUsedAsCondition($cond);
-        if (($args = $this->propertyProbeArguments($cond)) !== null) {
-            return $this->getIndent() . $openPrefix . '(typephp_property_bool(' . $args . ')) {' . PHP_EOL;
+        if (($test = $this->tryFieldCast($cond, Type::BOOL)) !== null) {
+            return $this->getIndent() . $openPrefix . '(' . $test . ') {' . PHP_EOL;
         }
+        // Check eligibility before lowering a nested ?? materializes its result.
+        $guard = $this->dimensionConditionGuard($cond);
         [$condExpr, $beforeStmts, $afterStmts] = $this->parseExprWithCapturedStmts($cond);
         $code = '';
         $code .= $this->formatCapturedStmtLines($beforeStmts);
         if ($afterStmts) {
             // Boolean results own no zval resources and can survive operand
             // cleanup in native storage without changing evaluation order.
-            $type = $this->detectTypeOfExpr($cond) === Type::BOOL ? Type::BOOL : Type::VAR;
+            $conditionType = $this->detectTypeOfExpr($cond);
+            $type = $conditionType === Type::BOOL ? Type::BOOL : Type::VAR;
             $tmpVar = $this->addTmpVar($type);
-            if ($type === Type::BOOL) {
-                $condExpr = $this->convertBoolExpr($condExpr);
+            if ($conditionType === Type::VAR && $this->isArithmeticValue($cond) && !$this->isWasiTarget()) {
+                // Keep the result alive until both operands have been released.
+                $code .= $this->getIndent() . 'typephp_assign_field(' . $tmpVar . ', ' . $condExpr . ');' . PHP_EOL;
+            } else {
+                if ($type === Type::BOOL) {
+                    $condExpr = $this->convertBoolExpr($condExpr);
+                }
+                $code .= $this->getIndent() . $tmpVar . ' = ' . $condExpr . ';' . PHP_EOL;
             }
-            $code .= $this->getIndent() . $tmpVar . ' = ' . $condExpr . ';' . PHP_EOL;
             $code .= $this->formatCapturedStmtLines($afterStmts);
             $condExpr = $tmpVar;
         }
@@ -2482,6 +2514,10 @@ abstract class CompilerBase implements PropertyAccessContext
             $condExpr = '(' . $condExpr . ')';
         }
         $condExpr = $this->convertConditionExpr($cond, $condExpr);
+        if ($guard !== null) {
+            $condExpr = '[&]() -> bool { ' . $guard . PHP_EOL . $code . $this->getIndent() . 'return ' . $condExpr . '; }()';
+            $code = '';
+        }
         $code .= $this->getIndent() . $openPrefix . '(' . $condExpr . ') {' . PHP_EOL;
         return $code;
     }
@@ -2510,10 +2546,20 @@ abstract class CompilerBase implements PropertyAccessContext
 
     private function parseScopedStmts(array $stmts): string
     {
-        (new \TypePhp\Analysis\ArrayCapacityAnalyzer())->annotate($stmts);
+        (new ArrayCapacityAnalyzer())->annotate($stmts);
+        if ($this->context->scopeLevel === 1 && !$this->inGeneratorBody) {
+            (new LocalMapAnalyzer())->annotate(
+                $stmts,
+                fn (Expr\FuncCall $call): bool => $this->isContextBuiltinCall($call, 'count', 1, 1),
+                $this->useFunctions,
+            );
+        }
         $lines     = [];
         $last = array_key_last($stmts);
+        $store = null;
         foreach ($stmts as $i => $v) {
+            $previous = $store;
+            $store = null;
             $class                 = $v->getType();
             $this->context->statements->clear();
             $result                = '';
@@ -2525,8 +2571,14 @@ abstract class CompilerBase implements PropertyAccessContext
             switch ($class) {
                 case 'Stmt_Expression':
                     $v->expr->setAttribute(self::ATTR_STATEMENT_EXPRESSION, true);
-                    $this->assertMustUseResultIsConsumed($v->expr);
-                    if ($this->inGeneratorBody && $v->expr instanceof Expr\Yield_) {
+                    $discarded = $this->resolveDiscardedCall($v->expr);
+                    if (isset($discarded->containerReturn['nativeResult'])) {
+                        // Keep side effects and release the unused result even on throw.
+                        $result = $this->withTemporaryContainer(
+                            [$v->expr, $discarded->containerReturn, []],
+                            static fn(string $ref): string => "(void) $ref",
+                        ) . ';';
+                    } elseif ($this->inGeneratorBody && $v->expr instanceof Expr\Yield_) {
                         $result = $this->parseYieldStmt($v->expr);
                     } elseif ($this->inGeneratorBody && $v->expr instanceof Expr\YieldFrom) {
                         $result = $this->parseYieldFromStmt($v->expr);
@@ -2535,6 +2587,15 @@ abstract class CompilerBase implements PropertyAccessContext
                         $result = $expression === '' ? '' : $expression . ';';
                         if ($v->expr instanceof Expr\Assign && $result !== '') {
                             $result = $this->guardRepeatedStringStore($v->expr, $result);
+                        }
+                        if (!$this->context->statements->hasPending() && !$this->debug && !$this->inGeneratorBody) {
+                            $target = $this->context->statements->integerStore;
+                            if ($target && ($v->expr instanceof Expr\Assign || $v->expr instanceof Expr\AssignOp\Coalesce)
+                                && $v->expr->var === $target) {
+                                $store = [$target, count($lines)];
+                            } elseif ($previous !== null) {
+                                $result = $this->forwardIntegerStore($previous[0], $v->expr, $lines[$previous[1]], $result);
+                            }
                         }
                     }
                     break;
@@ -2672,7 +2733,7 @@ abstract class CompilerBase implements PropertyAccessContext
         return implode(PHP_EOL, $lines);
     }
 
-    protected function assertMustUseResultIsConsumed(NodeAbstract $expr): void
+    protected function resolveDiscardedCall(NodeAbstract $expr): ?FunctionDef
     {
         $functionDef = $this->resolveCalledFunctionDef($expr);
         if ($functionDef?->mustUse) {
@@ -2688,13 +2749,14 @@ abstract class CompilerBase implements PropertyAccessContext
                 $expr->getStartLine(),
             ));
         }
+        return $functionDef;
     }
 
     protected function resolveCalledFunctionDef(NodeAbstract $expr): ?FunctionDef
     {
         if ($expr instanceof Expr\FuncCall && $expr->name instanceof Node\Name) {
-            $name = $this->parseIdentifier($expr->name);
-            $native = $this->findNativeFunction($name);
+            $target = $this->resolveStaticFunctionCallTarget($expr->name);
+            $native = $this->findNativeFunction($target['nativeLookup']);
             return $native ? $this->getFunction($native) : null;
         }
         if ($expr instanceof Expr\MethodCall && $expr->name instanceof Node\Identifier) {
@@ -2752,6 +2814,19 @@ abstract class CompilerBase implements PropertyAccessContext
 
     protected function detectClassOfExpr(NodeAbstract $expr): string
     {
+        if ($expr instanceof Expr\StaticCall && \TypePhp\Transform\ThreadValidationVisitor::isFactory($expr)) {
+            return 'Std\\Thread';
+        }
+        if ($this->nativeEnumDeclarations && ($enum = $this->nativeEnumExpressionClass($expr)) !== '') {
+            return $enum;
+        }
+        if ($expr instanceof Expr\FuncCall && $expr->name instanceof Expr && !$expr->isFirstClassCallable()) {
+            $class = $this->callbackValueSignature($expr->name)['classes'][0] ?? '';
+            // A Zend result declaration does not prove the concrete dispatch class.
+            if ($class !== '' && ($this->isNativeObjectClass($class) || $this->isFinalClass($class) || $this->isInterface($class))) {
+                return $class;
+            }
+        }
         if ($expr instanceof Expr\ArrayDimFetch && ($element = $this->getLiteralArrayElement($expr)) !== null) {
             return $element['class'];
         }
@@ -2793,6 +2868,15 @@ abstract class CompilerBase implements PropertyAccessContext
             return 'Closure';
         }
         if ($expr instanceof Expr\Ternary) {
+            // Two direct constructions of the same built-in have an exact
+            // receiver class even when the constructor arguments differ.
+            if ($expr->if instanceof Expr\New_ && $expr->else instanceof Expr\New_
+                && $expr->if->class instanceof Node\Name && $expr->else->class instanceof Node\Name) {
+                $class = $this->detectClassOfExpr($expr->if);
+                if ($class !== '' && $this->isInternalClass($class) && $class === $this->detectClassOfExpr($expr->else)) {
+                    return $class;
+                }
+            }
             return $this->getCommonNativeObjectExpressionClass([
                 $expr->if ?? $expr->cond,
                 $expr->else,
@@ -2806,6 +2890,14 @@ abstract class CompilerBase implements PropertyAccessContext
         }
         if ($expr instanceof Expr\BinaryOp\Coalesce) {
             return $this->getCoalesceObjectClass($expr);
+        }
+        if ($expr instanceof Expr\MethodCall && $expr->name instanceof Node\Identifier
+            && in_array(strtolower($expr->name->name), ['getordefault', 'pop', 'remove', 'first', 'last', 'swapremove', 'reduce'], true)
+            && ($container = $this->stdMethodReceiver($expr)) !== null) {
+            if (strtolower($expr->name->name) === 'reduce') {
+                return $this->stdAlgorithmSignature($expr, $container)['classes'][0] ?? '';
+            }
+            return $this->stdMethodResultType($expr, $container) === Type::OBJECT ? ($container['class'] ?? '') : '';
         }
         if ($expr instanceof Expr\MethodCall && $this->isNamedMethod($expr->name)) {
             $keywordType = $this->findKeywordMethod($this->parseIdentifier($expr->name));
@@ -2853,6 +2945,11 @@ abstract class CompilerBase implements PropertyAccessContext
             if ($object === 'this_') {
                 return $this->getFullClassName();
             }
+            // Foreach and control-flow joins can invalidate a dispatch proof.
+            // The declared Native pointer type still constrains every value.
+            if ($this->isNativeObjectVar($object)) {
+                return $this->getNativeObjectVarClass($object);
+            }
             if ($this->isTypedObject($object)) {
                 return $this->getObjectType($object);
             }
@@ -2891,22 +2988,11 @@ abstract class CompilerBase implements PropertyAccessContext
                 }
             }
         }
-        if ($this->isArrayDimFetch($expr) and $this->isStdContainerExpr($expr)) {
-            if ($this->isStdArrayExpr($expr)) {
-                if (!$expr->hasAttribute('stdArrayDimFetch')) {
-                    $this->parseStdArrayDimFetch($expr);
-                }
-                $attr = $expr->getAttribute('stdArrayDimFetch');
-                if ($attr['accessLevel'] === $attr['totalLevel']) {
-                    return $this->getStdContainerVarInfo($attr['var'])['class'] ?? '';
-                }
-                return '';
-            }
-            if (!$expr->hasAttribute('stdContainerDimFetch')) {
-                $this->parseStdContainerDimFetch($expr);
-            }
-            $attr = $expr->getAttribute('stdContainerDimFetch');
-            return $this->getStdContainerVarInfo($attr['var'])['class'] ?? '';
+        if ($expr instanceof Expr\ArrayDimFetch && ($access = $this->temporaryContainerAccess($expr)) !== null) {
+            return count($access[2]) === count($access[1]['dimensions'] ?? [1]) ? ($access[1]['class'] ?? '') : '';
+        }
+        if ($expr instanceof Expr\ArrayDimFetch && ($element = $this->stdElementInfo($expr)) !== null) {
+            return $element['class'] ?? '';
         }
         if ($this->isFuncCallExpr($expr) and $this->isNameExpr($expr->name)) {
             $fn = $this->parseIdentifier($expr->name);
@@ -2965,6 +3051,9 @@ abstract class CompilerBase implements PropertyAccessContext
             }
         }
         if ($this->isStaticCall($expr) and $this->isNameExpr($expr->class) and $this->isNamedMethod($expr->name)) {
+            if ($this->isStdClassExpr($expr->class) && strcasecmp($expr->name->toString(), 'buffer') === 0) {
+                return 'buffer';
+            }
             if ($this->isStdClassExpr($expr->class)
                 && strtolower($this->parseIdentifier($expr->name)) === 'object'
                 && count($expr->args) === 2
@@ -3016,6 +3105,9 @@ abstract class CompilerBase implements PropertyAccessContext
         if ($this->isVarExpr($expr)) {
             return $this->getDeclaredObjectType($this->parseVariable($expr));
         }
+        if ($expr instanceof Expr\FuncCall && $expr->name instanceof Expr && !$expr->isFirstClassCallable()) {
+            return $this->callbackValueSignature($expr->name)['classes'][0] ?? '';
+        }
         return '';
     }
 
@@ -3039,7 +3131,7 @@ abstract class CompilerBase implements PropertyAccessContext
         // determined concrete mismatch.
         $class = ltrim($class, '\\');
         $expected = ltrim($expected, '\\');
-        if (strcasecmp($class, $expected) === 0) {
+        if ($this->isSameClassName($class, $expected)) {
             return true;
         }
 
@@ -3185,11 +3277,26 @@ abstract class CompilerBase implements PropertyAccessContext
         if ($v->expr !== null) {
             $this->assertImmutableObjectDoesNotEscape($v->expr, 'a return value');
         }
+        if (!$this->context->inClosure && isset($this->functionDef->containerReturn['nativeResult'])) {
+            return $this->parseContainerReturn($v, $this->functionDef->containerReturn);
+        }
         if ($v->expr !== null && $this->isVarExpr($v->expr)) {
             $this->assertStdContainerDoesNotEscapeNativeObjects(
                 $v,
                 $this->parseIdentifier($v->expr),
             );
+        }
+        if ($this->context->nativeCallbackReturnClass !== '') {
+            return $this->parseNativeCallbackReturn($v, $this->context->nativeCallbackReturnClass);
+        }
+        if (!$this->context->inClosure && $this->functionDef->callbackReturn !== null) {
+            $expected = $this->functionDef->callbackReturn;
+            if ($v->expr === null || $this->callbackValueSignature($v->expr, $expected) !== $expected) {
+                $this->fatalError($v, 'Return requires a matching callback signature');
+            }
+            if ($this->isNativeCallback($expected)) {
+                return 'return ' . $this->parseNativeCallbackValue($v->expr, $expected) . ';';
+            }
         }
         if (!$this->context->inClosure && $this->functionDef->containerReturn !== null) {
             return $this->parseContainerReturn($v, $this->functionDef->containerReturn);
@@ -3361,7 +3468,7 @@ abstract class CompilerBase implements PropertyAccessContext
                 if (!$this->functionDef->returnNullable) {
                     $this->fatalError($v, "The return type is non-nullable native object `{$nativeReturnClass}`");
                 }
-                return 'return nullptr;';
+                return 'return ' . $this->nativeNull($nativeReturnClass) . ';';
             }
             $objectClass = $this->detectClassOfExpr($v->expr);
             if ($objectClass === '' || !$this->isNativeObjectClass($objectClass)
@@ -3376,8 +3483,7 @@ abstract class CompilerBase implements PropertyAccessContext
             $returnExpr = $this->parseExprAsValue($v->expr);
             $returnCode = $this->functionDef->returnNullable
                 ? $returnExpr
-                : 'php::nativeRequireObject(' . $returnExpr . ', "'
-                    . addslashes($nativeReturnClass) . '")';
+                : $this->requireNativeValue($nativeReturnClass, $returnExpr);
 
             if ($this->context->statements->afterCount() === $afterStmtCount) {
                 return 'return ' . $returnCode . ';';
@@ -3389,12 +3495,11 @@ abstract class CompilerBase implements PropertyAccessContext
             // precise root slot, then append the boundary operation after the
             // expression's cleanup statements.
             $tmpVar = $this->genTmpVarName();
-            $this->addLocalVar($tmpVar, $this->getNativeObjectPointerType($nativeReturnClass));
+            $this->addLocalVar($tmpVar, $this->getNativeStorageType($nativeReturnClass));
             $this->addNativeObject($tmpVar, $nativeReturnClass);
             $finalReturn = $this->functionDef->returnNullable
                 ? $tmpVar
-                : 'php::nativeRequireObject(' . $tmpVar . ', "'
-                    . addslashes($nativeReturnClass) . '")';
+                : $this->requireNativeValue($nativeReturnClass, $tmpVar);
             $this->addAfterStmtLine($this->getIndent() . 'return ' . $finalReturn . ';');
             return $tmpVar . ' = ' . $returnExpr . ';';
         }
@@ -3416,18 +3521,20 @@ abstract class CompilerBase implements PropertyAccessContext
             // Keep the zval type until the declared return boundary has been
             // checked. Converting first would silently coerce invalid values.
             $tmpVar = $this->addTmpVar(Type::VAR);
-            $code = $tmpVar . ' = (' . $expr . ');' . PHP_EOL;
-            $code .= $this->genStrictScalarReturnCheck($tmpVar, $returnType);
-            $code .= $this->getIndent() . 'return '
-                . $this->convertExprType($tmpVar, $returnType, Type::VAR) . ';';
-            return $code;
+            // Complete argument write-backs and cleanup before checking the
+            // captured value and leaving the function.
+            $this->addAfterStmtLine($this->genStrictScalarReturnCheck($tmpVar, $returnType)
+                . $this->getIndent() . 'return ' . $this->convertExprType($tmpVar, $returnType, Type::VAR) . ';');
+            return $tmpVar . ' = (' . $expr . ');';
         }
 
         if ($this->isClosureScalarReturnProven($v->expr)) {
+            $expr = $this->unboxClosureScalarResult($v->expr, $expr);
             // Capture the result before pending statements using native scalar
             // storage. A proven scalar needs neither an owning Variant slot
             // nor a runtime check of its already known tag.
-            if ($this->isVarExpr($v->expr) || $this->isScalar($v->expr)) {
+            if (($this->isVarExpr($v->expr) || $this->isScalar($v->expr))
+                && $this->context->statements->afterCount() === 0) {
                 return 'return ' . $expr . ';';
             }
             $tmpVar = $this->addTmpVar($type);
@@ -3491,7 +3598,8 @@ abstract class CompilerBase implements PropertyAccessContext
             // reference commits it can initialize the return slot directly;
             // item/property reads must retain their existing snapshots.
             $code = 'return ' . $exprCode . ';';
-        } elseif (!$this->isVarExpr($v->expr) and !$this->isScalar($v->expr)) {
+        } elseif ($this->context->statements->afterCount() !== 0
+            || (!$this->isVarExpr($v->expr) && !$this->isScalar($v->expr))) {
             // If return uses an Indirect statement, the variable may be
             // destructed early, producing a dangling pointer. Assign the
             // Indirect to a temporary variable; Ctor::Copy releases the
@@ -3516,11 +3624,24 @@ abstract class CompilerBase implements PropertyAccessContext
         return self::MULTI_RETURN_NAMESPACE . '::' . self::PREFIX . $nativeName;
     }
 
+    private function unboxClosureScalarResult(NodeAbstract $expr, string $code): string
+    {
+        // A short ternary can have two integer branches but still materialize
+        // a Variant when branch cleanup is required. Extract the proven scalar
+        // before storing it in a native return slot or running cleanup.
+        return $this->getLoweredExpressionType($expr) === Type::VAR
+            ? $this->convertExprFromType($this->detectTypeOfExpr($expr), $code, Type::VAR)
+            : $code;
+    }
+
     protected function isClosureScalarReturnProven(NodeAbstract $expr): bool
     {
         $type = $this->detectTypeOfExpr($expr);
         return $this->context->inClosure
             && in_array($type, [Type::INT, Type::FLOAT, Type::BOOL], true)
+            // Argument unpacking can route a statically typed call through
+            // php::call(), whose result is a Variant even for scalar functions.
+            && !($expr instanceof Expr\CallLike && $this->hasUnpackCallArg($expr->getRawArgs()))
             // Boxed numeric modes may widen or use non-native arithmetic.
             && $this->getNativeType($type) === $type
             && (!$this->context->closureReturnTypeCheck
@@ -3742,6 +3863,17 @@ abstract class CompilerBase implements PropertyAccessContext
         string $const,
         ?string $accessingClass = null,
     ): string|false {
+        if ($this->hasInterface($class)) {
+            $constant = $this->findCompileTimeInterfaceConstant($class, $const)[1] ?? null;
+            if (!$constant || !$constant->codegenFinalized || $constant->hasMaterializedTemporaries
+                || $constant->arrayExpr !== '' || !in_array($constant->loweredType, [Type::INT, Type::FLOAT, Type::BOOL, Type::STR], true)
+                || $this->classConstantValueRequiresRuntimeCall($constant->value)) {
+                return false;
+            }
+            $expr->setAttribute('nativeConst', $constant);
+            $this->recordInlinedConstantDependencies($constant);
+            return $constant->value;
+        }
         if (!$this->hasClass($class)) {
             return false;
         }
@@ -3776,6 +3908,10 @@ abstract class CompilerBase implements PropertyAccessContext
                 }
                 $interfaceConstDef = $interfaceDef->constants[$const];
                 if ($interfaceConstDef->type === Type::ARRAY) {
+                    $this->recordSymbolUse(
+                        $this->file,
+                        $this->getClassDependencySymbol($interfaceDef->getNamespacedName(false)),
+                    );
                     return $this->getNativeClassConstName($interfaceConstDef->name, $interfaceDef->namespace, $interfaceDef->name);
                 }
                 if (!$interfaceConstDef->codegenFinalized) {
@@ -3796,6 +3932,7 @@ abstract class CompilerBase implements PropertyAccessContext
                     return false;
                 }
                 $expr->setAttribute('nativeConst', $interfaceConstDef);
+                $this->recordInlinedConstantDependencies($interfaceConstDef);
                 return $interfaceConstDef->value;
             }
         }
@@ -3811,6 +3948,10 @@ abstract class CompilerBase implements PropertyAccessContext
             $this->fatalError($expr, 'Constant `' . $classDef->getNamespacedName() . '::' . $const . '` is not accessible');
         }
         if ($constDef->type === Type::ARRAY) {
+            $this->recordSymbolUse(
+                $this->file,
+                $this->getClassDependencySymbol($classDef->getNamespacedName(false)),
+            );
             return $this->getNativeClassConstName($constDef->name, $classDef->namespace, $classDef->name);
         } else {
             // Forward constant references may be encountered while the
@@ -3839,7 +3980,16 @@ abstract class CompilerBase implements PropertyAccessContext
                 return false;
             }
             $expr->setAttribute('nativeConst', $constDef);
+            $this->recordInlinedConstantDependencies($constDef);
             return $constDef->value;
+        }
+    }
+
+    /** Propagate an inlined constant initializer's dependencies to the consumer. */
+    private function recordInlinedConstantDependencies(ConstantDef $constDef): void
+    {
+        foreach ($constDef->dependencySymbols as $symbol) {
+            $this->recordSymbolUse($this->file, $symbol);
         }
     }
 
@@ -3897,6 +4047,19 @@ abstract class CompilerBase implements PropertyAccessContext
 
     protected function detectTypeOfExpr($expr): string
     {
+        if ($this->nativeEnumDeclarations && $expr instanceof Expr\PropertyFetch
+            && $this->isNativeEnum($enum = $this->detectClassOfExpr($expr->var))) {
+            return $this->nativeEnumPropertyType($expr, $enum);
+        }
+        if ($expr instanceof Variable && $expr->getAttribute('owningStdBox')) {
+            return Type::VAR;
+        }
+        if ($expr instanceof Expr\MethodCall && $expr->hasAttribute(GenericLowering::CLOSURE_CONVERSION)) {
+            return Type::OBJECT;
+        }
+        if ($expr instanceof Expr\StaticCall && \TypePhp\Transform\ThreadValidationVisitor::isFactory($expr)) {
+            return Type::OBJECT;
+        }
         if ($expr instanceof Expr\StaticCall && $expr->hasAttribute('typephpAsync')) {
             return Type::VAR;
         }
@@ -3904,6 +4067,9 @@ abstract class CompilerBase implements PropertyAccessContext
             return $this->detectTypeOfExpr($expr->expr);
         }
         if ($expr instanceof Expr\MethodCall && $this->isNamedMethod($expr->name)) {
+            if (($container = $this->stdMethodReceiver($expr)) !== null) {
+                return $this->stdMethodResultType($expr, $container);
+            }
             $keywordType = $this->findKeywordMethod($this->parseIdentifier($expr->name));
             if ($keywordType !== null) {
                 return $keywordType;
@@ -3994,6 +4160,8 @@ abstract class CompilerBase implements PropertyAccessContext
             case 'Expr_Array':
             case 'Expr_Cast_Array':
                 return Type::ARRAY;
+            case 'Expr_BinaryOp_Spaceship':
+                return Type::INT;
             case 'Expr_BinaryOp_Concat':
             case 'Expr_AssignOp_Concat':
             case 'Expr_Cast_String':
@@ -4112,6 +4280,10 @@ abstract class CompilerBase implements PropertyAccessContext
                 if ($expr->isFirstClassCallable()) {
                     return Type::OBJECT;
                 }
+                if ($expr->name instanceof Expr && !$expr->name instanceof Expr\Variable
+                    && ($signature = $this->callbackValueSignature($expr->name)) !== null) {
+                    return $signature['result'];
+                }
                 if ($expr->name instanceof Expr\Variable && is_string($expr->name->name)
                     && isset($this->context->callbackSignatures[$this->parseVariable($expr->name)])) {
                     return $this->context->callbackSignatures[$this->parseVariable($expr->name)]['result'];
@@ -4151,6 +4323,9 @@ abstract class CompilerBase implements PropertyAccessContext
             case 'Expr_MethodCall':
                 if ($this->isNamedMethod($expr->name)) {
                     $method = $this->parseIdentifier($expr->name);
+                    if (($bufferMethod = $this->directBufferMethod($expr)) !== null) {
+                        return $bufferMethod[1];
+                    }
                     // Class definition resolution (handles this_, typed VarExpr)
                     $classDef = $this->resolveObjectClassDef($expr->var);
                     if ($classDef !== null && $classDef->hasMethod($method)) {
@@ -4219,7 +4394,7 @@ abstract class CompilerBase implements PropertyAccessContext
                             'bigint' => Type::BIGINT,
                             'decimal' => Type::DECIMAL,
                             'bigfloat' => Type::BIGFLOAT,
-                            'object' => Type::OBJECT,
+                            'object', 'buffer' => Type::OBJECT,
                             'expected', 'unexpected' => Type::BOOL,
                             default => Type::VAR,
                         };
@@ -4287,29 +4462,17 @@ abstract class CompilerBase implements PropertyAccessContext
                 }
                 return $this->detectStaticClassConstantStorageType($expr);
             case 'Expr_ArrayDimFetch':
+                if (($access = $this->temporaryContainerAccess($expr)) !== null) {
+                    return count($access[2]) === count($access[1]['dimensions'] ?? [1]) ? $access[1]['type'] : Type::ARRAY;
+                }
                 if (($element = $this->getLiteralArrayElement($expr)) !== null) {
                     return $element['type'];
                 }
                 if (($typedArray = $this->getTypedArrayReadDefinition($expr)) !== null) {
                     return $typedArray['type'];
                 }
-                if ($this->isStdArrayExpr($expr)) {
-                    if (!$expr->hasAttribute('stdArrayDimFetch')) {
-                        $this->parseStdArrayDimFetch($expr);
-                    }
-                    $attr = $expr->getAttribute('stdArrayDimFetch');
-                    if ($attr['accessLevel'] === $attr['totalLevel']) {
-                        return $this->getStdContainerVarInfo($attr['var'])['type'];
-                    } else {
-                        return Type::ARRAY;
-                    }
-                }
-                if ($this->isStdContainerExpr($expr)) {
-                    if (!$expr->hasAttribute('stdContainerDimFetch')) {
-                        $this->parseStdContainerDimFetch($expr);
-                    }
-                    $attr = $expr->getAttribute('stdContainerDimFetch');
-                    return $this->getStdContainerVarInfo($attr['var'])['type'];
+                if (($element = $this->stdElementInfo($expr)) !== null) {
+                    return $element['type'];
                 }
                 break;
             case 'Expr_New':
@@ -4422,6 +4585,15 @@ abstract class CompilerBase implements PropertyAccessContext
         return $tmpVar;
     }
 
+    private function promoteUpdateResult(Expr $target, string $result): string
+    {
+        if ($target instanceof Expr\ArrayDimFetch && ($info = $this->stdElementInfo($target)) !== null) {
+            return $this->promoteStdValue($info, $result);
+        }
+        $property = $this->getNativePropertyDef($target);
+        return $property === null ? $result : $this->promoteNativeObjectPropertyValue($property, $result);
+    }
+
     protected function parsePreInc(Expr\PreInc $expr): string
     {
         if ($this->getTypedArrayAccessDefinition($expr->var) !== null) {
@@ -4448,10 +4620,7 @@ abstract class CompilerBase implements PropertyAccessContext
             $this->errorUndefinedVariable($expr->var);
         }
         $result = '++' . $var;
-        $property = $this->getNativePropertyDef($expr->var);
-        return $property === null
-            ? $result
-            : $this->promoteNativeObjectPropertyValue($property, $result);
+        return $this->promoteUpdateResult($expr->var, $result);
     }
 
     /**
@@ -4883,10 +5052,7 @@ abstract class CompilerBase implements PropertyAccessContext
                 $this->fatalError($expr, "Cannot use {$opName} on {$type}. Use " . ($op === '+' ? '+= 1' : '-= 1') . ' instead (Big* types are immutable).');
             }
             $result = $var . str_repeat($op, 2);
-            $property = $this->getNativePropertyDef($expr->var);
-            return $property === null
-                ? $result
-                : $this->promoteNativeObjectPropertyValue($property, $result);
+            return $this->promoteUpdateResult($expr->var, $result);
         }
         if ($this->isStaticPropertyFetch($expr->var)) {
             $native = $this->parseNativeStaticPropertyFetch($expr->var);
@@ -4942,10 +5108,7 @@ abstract class CompilerBase implements PropertyAccessContext
             $this->errorUndefinedVariable($expr->var);
         }
         $result = '--' . $var;
-        $property = $this->getNativePropertyDef($expr->var);
-        return $property === null
-            ? $result
-            : $this->promoteNativeObjectPropertyValue($property, $result);
+        return $this->promoteUpdateResult($expr->var, $result);
     }
 
     protected function parsePrint(Expr\Print_ $expr): string
@@ -4982,6 +5145,17 @@ abstract class CompilerBase implements PropertyAccessContext
         if (!$expr->class instanceof Node\Stmt\Class_ && !$this->isNameExpr($expr->class)) {
             $this->assertNotNativeObjectDynamicClassTarget($expr->class, $expr);
         }
+        if ($expr->class instanceof Expr\Variable && !$expr->args
+            && ($name = $this->knownCallName($expr->class)) !== null
+            && $name !== '' && $this->hasClass($name)) {
+            $class = $this->getClass($name);
+            if (!$class->nativeObject && !$class->enum && !$class->trait && !$class->isAbstract()
+                && !$class->extends && !$class->hasMethod('__construct')
+                && strcasecmp($class->getNamespacedName(false), $name) === 0) {
+                $expr = clone $expr;
+                $expr->class = new Node\Name\FullyQualified($name);
+            }
+        }
         $ctorClassName = '';
         // Anonymous class.
         if ($expr->class instanceof Node\Stmt\Class_) {
@@ -5014,8 +5188,14 @@ abstract class CompilerBase implements PropertyAccessContext
                     && $this->canEmbedAnonymousClassOpcode()) {
                     $opcodePath = $this->embedAnonymousClassCode($className, $classCode);
                     $this->localHeaders[] = 'typephp_opcode_table.h';
-                    $this->addBeforeStmtLine('typephp_opcode_table_require("'
-                        . $this->escapeString($opcodePath) . '");');
+                    $require = 'typephp_opcode_table_require("' . $this->escapeString($opcodePath) . '");';
+                    $cachedClass = $this->localLoopCallCache('zend_class_entry *');
+                    if ($cachedClass !== null) {
+                        $this->addBeforeStmtLine('if (UNEXPECTED(!' . $cachedClass . ')) { ' . $require
+                            . ' ' . $cachedClass . ' = ' . $this->getClassEntryPtr('\\' . $className) . '; }');
+                    } else {
+                        $this->addBeforeStmtLine($require);
+                    }
                 } else {
                     $this->addBeforeStmtLine('static THREAD_LOCAL bool ' . $className . '_defined = false;');
                     $this->addConstData($className . '_code', $classCode);
@@ -5023,7 +5203,7 @@ abstract class CompilerBase implements PropertyAccessContext
                         . $className . '_defined = true; php::eval((const char *)' . $className . '_code);}');
                 }
                 $className = '\\' . $className;
-                $cePtr     = $this->getClassEntryPtr($className);
+                $cePtr = $cachedClass ?? $this->getClassEntryPtr($className);
                 $ctorClassName = $className;
             } else {
                 $this->fatalError($expr, 'must be anonymous class');
@@ -5048,6 +5228,9 @@ abstract class CompilerBase implements PropertyAccessContext
                         $className = $this->getNamespacedClassName($className);
                     }
                     $ctorClassName = $className;
+                    if ($this->isNativeEnum($className)) {
+                        $this->fatalError($expr, "Cannot instantiate Native enum $className");
+                    }
                     $this->assertNativeClassNotUsedWithReflection($expr, $className);
                     if ($this->isAbstractClass($className)) {
                         $this->fatalError($expr, "abstract class `{$className}` cannot be instantiated");
@@ -5077,9 +5260,10 @@ abstract class CompilerBase implements PropertyAccessContext
                             if ($expr->args !== []) {
                                 $this->fatalError($expr, "Native class `{$className}` does not have a constructor");
                             }
-                            return $stackSlot === null
+                            $allocation = $stackSlot === null
                                 ? 'php::nativeConstructObject<' . $cppClass . '>(' . $descriptor . ')'
                                 : $stackSlot . '.constructObject()';
+                            return $this->externalNativeCall($this->getClass($className), $allocation, '__construct');
                         }
                         $nativeCtor = $this->getNativeMethod($expr, $className, '__construct');
                         if ($nativeCtor === false) {
@@ -5097,8 +5281,9 @@ abstract class CompilerBase implements PropertyAccessContext
                         if ($stackSlot !== null) {
                             return $stackSlot . '.constructObject(' . $nativeArgs . ')';
                         }
-                        return 'php::nativeConstructObject<' . $cppClass . '>(' . $descriptor
+                        $allocation = 'php::nativeConstructObject<' . $cppClass . '>(' . $descriptor
                             . ($nativeArgs === '' ? '' : ', ' . $nativeArgs) . ')';
+                        return $this->externalNativeCall($this->getClass($className), $allocation, '__construct');
                     }
                     $cePtr = $this->getLocalClassEntryPtr($className);
                 }
@@ -5109,16 +5294,125 @@ abstract class CompilerBase implements PropertyAccessContext
 
         $args = $expr->args;
         if (empty($args)) {
+            if (!$this->debug && !$this->isNanoMode() && !$this->isWasiTarget()
+                && $expr->class instanceof Node\Name && strcasecmp(ltrim($ctorClassName, '\\'), 'stdClass') === 0) {
+                return 'php::newStdClass(' . $cePtr . ')';
+            }
             return 'php::newObject(' . $cePtr . ')';
         }
-        return 'php::newObject(' . $cePtr . ', ' . $this->parseCallArgs($args, '__construct', $ctorClassName) . ')';
+        $arguments = $this->parseCallArgs($args, '__construct', $ctorClassName);
+        if ($expr->class instanceof Node\Name
+            && ($promoted = $this->promotedConstructor($ctorClassName, $args)) !== null) {
+            return 'typephp_new_promoted_object(' . $cePtr . ', ' . $promoted . ', ' . $arguments . ')';
+        }
+        $builtin = strtolower(ltrim($ctorClassName, '\\'));
+        if (!$this->debug && !$this->isNanoMode() && !$this->isWasiTarget() && $expr->class instanceof Node\Name
+            && in_array($builtin, ['reflectionclass', 'reflectionfunction', 'exception', 'error', 'arrayobject', 'arrayiterator'], true)
+            && $this->isInternalClass($ctorClassName)
+            && count($args) <= match ($builtin) {
+                'reflectionclass', 'reflectionfunction' => 1,
+                'arrayiterator' => 2,
+                default => 3,
+            }
+            && !array_filter($args, fn(Node\Arg $arg) => $arg->unpack || $arg->name || $arg->byRef)) {
+            if ($builtin === 'reflectionclass') {
+                $target = $args[0]->value;
+                if ($target instanceof Expr\ClassConstFetch && $target->class instanceof Node\Name
+                    && $target->name instanceof Node\Identifier && $target->name->name === 'class'
+                    && $this->context->getMaterializedExpression($target) === null
+                    && !$target->class->isSpecialClassName()
+                    && $this->hasClass($declared = $this->getNamespacedClassName($this->parseIdentifier($target->class)))
+                    && !$this->isNativeObjectClass($declared) && !$this->getClass($declared)->enum
+                    && $declared === $this->getClass($declared)->getNamespacedName(false)) {
+                    return 'typephp_reflect_declared_class(' . $cePtr . ', ' . $this->getLocalClassEntryPtr($declared) . ')';
+                }
+                $slot = $this->localLoopCallCache('TypePhpClassNameCache');
+                return 'typephp_reflect_class(' . $cePtr . ', ' . $arguments . ($slot ? ', &' . $slot : '') . ')';
+            }
+            $arguments = 'php::BuiltinArgs{{}, ' . $arguments . '}';
+        }
+        return 'php::newObject(' . $cePtr . ', ' . $arguments . ')';
+    }
+
+    /**
+     * Only follow a preceding, single-write local. A reference or a
+     * possible rebind leaves the check to the runtime object's handlers.
+     */
+    private function enumCloneOperand(Expr $value): bool
+    {
+        if ($value instanceof CallLike && $value->isFirstClassCallable()) {
+            return false;
+        }
+        if ($value instanceof Expr\ErrorSuppress) {
+            return $this->enumCloneOperand($value->expr);
+        }
+        if ($value instanceof Expr\Ternary) {
+            return $this->enumCloneOperand($value->if ?? $value->cond) && $this->enumCloneOperand($value->else);
+        }
+        if ($value instanceof Expr\Match_) {
+            foreach ($value->arms as $arm) {
+                if (!$this->enumCloneOperand($arm->body)) {
+                    return false;
+                }
+            }
+            return $value->arms !== [];
+        }
+        if (($value instanceof Expr\ClassConstFetch || $value instanceof Expr\StaticCall)
+            && $value->class instanceof Node\Name && $value->name instanceof Node\Identifier) {
+            $name = $this->parseIdentifier($value->class);
+            $class = match (strtolower($name)) {
+                'self', 'static' => $this->classDef ? $this->getFullClassName() : '',
+                'parent' => $this->classDef?->extends ?? '',
+                default => $this->getNamespacedClassName($name),
+            };
+            $member = $value->name->toString();
+            if ($value instanceof Expr\ClassConstFetch) {
+                return $this->isDeclaredEnumCase($class, $member)
+                    || $this->isEnumCaseConstant($value, $class, $member);
+            }
+            if ($this->getClassDef($class)?->enumBackingType !== null
+                && in_array(strtolower($member), ['from', 'tryfrom'], true)) {
+                return true;
+            }
+        }
+        $class = $this->detectDeclaredClassOfExpr($value);
+        if ($class !== '' && ($this->getClassDef($class)?->enum
+            || in_array(strtolower(ltrim($class, '\\')), ['unitenum', 'backedenum'], true)
+            || (Reflection::isInternalClass($class) && Reflection::getClass($class)?->isEnum()))) {
+            return true;
+        }
+        if (!$value instanceof Variable || !is_string($value->name)
+            || $this->hasArgument($local = $this->parseVariable($value))
+            || !$this->hasLocalVar($local) || $this->context->getObjectBindingWriteCount($local) !== 1
+            || !$this->context->canRefineObjectBinding($local)) {
+            return false;
+        }
+        foreach ($this->context->functionStatements as $statement) {
+            if ($statement instanceof Node\Stmt\Expression && $statement->expr instanceof Expr\Assign
+                && $statement->expr->var instanceof Variable && $statement->expr->var->name === $value->name
+                && $statement->getEndFilePos() >= 0 && $statement->getEndFilePos() < $value->getStartFilePos()) {
+                return $this->enumCloneOperand($statement->expr->expr);
+            }
+        }
+        return false;
+    }
+
+    private function assertCloneableOperand(Expr $operand): void
+    {
+        if ($this->enumCloneOperand($operand)) {
+            $this->fatalError($operand, 'Cannot clone an enum case');
+        }
     }
 
     protected function parseClone(Expr\Clone_ $expr): string
     {
         $this->assertExprCanBeUsedAsValue($expr->expr, 'clone operand');
+        $this->assertCloneableOperand($expr->expr);
         $class = $this->detectClassOfExpr($expr->expr);
         if ($this->isNativeObjectClass($class)) {
+            if ($this->getClass($class)->nativeStub?->isCxxNative()) {
+                $this->fatalError($expr, 'C++ Native Classes cannot be cloned');
+            }
             $source = $this->isVarExpr($expr->expr)
                 ? $this->parseIdentifier($expr->expr)
                 : $this->materializeNativeObjectReceiver($expr->expr, $class);
@@ -5136,15 +5430,31 @@ abstract class CompilerBase implements PropertyAccessContext
                         "Call to {$visibility} {$declaringClassName}::__clone()",
                     );
                 }
-                $initializer = 'this_.' . $this->getNativeObjectMethodCppName('__clone') . '(); ';
+                $call = 'this_.' . $this->getNativeObjectMethodCppName('__clone') . '()';
+                $initializer = $this->externalNativeCall($declaringClass, $call, '__clone') . '; ';
             }
             if ($this->nativeObjectUsesVirtualClone($class)) {
                 return $this->getNativeObjectReceiver($source) . '.'
                     . self::NATIVE_VIRTUAL_CLONE_METHOD . '()';
             }
+            if ($cloneMethod === null && ($slot = $this->getNativeStackSlotForAllocation($expr)) !== null) {
+                return $slot . '.copyObject(' . $this->getNativeObjectReceiver($source) . ')';
+            }
             return 'php::nativeClone<' . $cpp . '>(' . $descriptor . ', '
                 . $this->getNativeObjectReceiver($source)
                 . ', [&](auto &this_) { ' . $initializer . '})';
+        }
+        if (!$this->debug && !$this->isWasiTarget() && $this->hasClass($class)
+            && $expr->expr instanceof Expr\Variable && $this->isPureCompositionValue($expr->expr, Type::OBJECT)
+            && $this->context->getMaterializedExpression($expr->expr) === null) {
+            $definition = $this->getClass($class);
+            if (!$definition->extends && !$definition->trait && $definition->hasMethod('__clone')
+                && ($definition->getMethodFlags('__clone') & Modifiers::PUBLIC)
+                && $this->hasFunction($hook = $this->getNativeName('__clone', $definition->namespace, $definition->name))) {
+                $this->recordSymbolUse($this->file, $this->getNativeFunctionDependencySymbol($hook));
+                return 'typephp_clone_with_hook(' . $this->parseExprAsValue($expr->expr) . ', '
+                    . $this->getLocalClassEntryPtr($class) . ', ' . self::PREFIX . $hook . ')';
+            }
         }
         return 'php::clone(' . $this->parseExprAsValue($expr->expr) . ')';
     }
@@ -5184,7 +5494,7 @@ abstract class CompilerBase implements PropertyAccessContext
                 // Static assignability proves the class relationship, but a
                 // nullable Native slot still follows PHP: null instanceof T
                 // is false. The raw-pointer null check is the only runtime work.
-                return '(' . $value . ' != nullptr)';
+                return '(' . $value . ' != ' . $this->nativeNull($valueClass) . ')';
             }
             return '(static_cast<void>(' . $value . '), false)';
         }
@@ -5193,6 +5503,16 @@ abstract class CompilerBase implements PropertyAccessContext
             $value = $this->parseExprAsValue($expr->expr);
             $classPtr = $this->resolveInstanceofClassPtr($expr->class);
             return 'php::instanceOf(' . $value . ', ' . $classPtr . ')';
+        } elseif (!$this->isWasiTarget() && $expr->expr instanceof Expr\Variable && is_string($expr->expr->name)
+            && $expr->class instanceof Expr\Variable && is_string($expr->class->name)
+            && $this->context->getMaterializedExpression($expr->expr) === null
+            && $this->context->getMaterializedExpression($expr->class) === null
+            && $this->isPureCompositionValue($expr->class, Type::STR)
+            && ($this->isPureCompositionValue($expr->expr, Type::OBJECT)
+                || $this->isPlainMixedLocal($expr->expr, $this->escapeVarName($expr->expr->name)))) {
+            $cache = $this->localLoopCallCache('TypePhpClassNameCache');
+            return 'typephp_instanceof_name(' . $this->parseIdentifier($expr->expr) . ', '
+                . $this->parseIdentifier($expr->class) . ($cache ? ', &' . $cache : '') . ')';
         } else {
             [$value, $beforeStmts, $afterStmts] = $this->parseExprWithCapturedStmts($expr->expr);
             $tmpVar = $this->addTmpVar(Type::VAR);
@@ -5236,10 +5556,10 @@ abstract class CompilerBase implements PropertyAccessContext
         } else {
             $className = $this->getNamespacedClassName($className);
         }
-        return $this->getClassEntryPtr($className);
+        return $this->getLocalClassEntryPtr($className);
     }
 
-    protected function parseInterpolatedString(Node\Scalar\InterpolatedString $expr): string
+    protected function parseInterpolatedString(Node\Scalar\InterpolatedString $expr, bool $forAppend = false): string
     {
         $parts = $expr->parts;
         if (($typed = $this->tryIntegerConcat($parts)) !== null) {
@@ -5269,8 +5589,11 @@ abstract class CompilerBase implements PropertyAccessContext
         }
 
         $constant = $this->context->localStrings?->constant($expr);
-        return $constant !== null ? $this->getLiteralString($constant)
-            : 'php::concat({' . implode(', ', $list) . '})';
+        if ($constant !== null) {
+            return $this->getLiteralString($constant);
+        }
+        $fallback = 'php::concat({' . implode(', ', $list) . '})';
+        return $forAppend ? $fallback : $this->concatLocalValues($parts, $fallback);
     }
 
     protected function parseInterpolatedStringPart(Node\InterpolatedStringPart $expr): string
@@ -5311,13 +5634,16 @@ abstract class CompilerBase implements PropertyAccessContext
 
     protected function parseExit(Expr\Exit_ $node): string
     {
+        // A worker may call exit from any compiled helper. Leave request
+        // teardown to Swoole rather than terminating the entire process.
+        $exit = $this->usesThreads ? 'typephp_thread::exitRequest' : 'php::aotExit';
         if (!$node->expr) {
-            return 'php::aotExit()';
+            return $exit . '()';
         }
         $status = $this->isNativeObjectClass($this->detectClassOfExpr($node->expr))
             ? $this->parseExprToString($node->expr)
             : $this->parseExprAsValue($node->expr);
-        return 'php::aotExit(' . $status . ')';
+        return $exit . '(' . $status . ')';
     }
 
     protected function parseStatic(Node\Stmt\Static_ $v): string
@@ -5486,6 +5812,7 @@ abstract class CompilerBase implements PropertyAccessContext
     protected function parseChainedExpr(NodeAbstract $node, string $op, bool $getValue = false): string
     {
         if ($op === self::OP_REFVAL) {
+            $this->assertStringOffsetWritable($node);
             $this->assertTypedArrayReferenceForbidden($node);
             $this->assertNativeArrayAccessReferenceForbidden($node);
             $this->assertNativeObjectReferenceForbidden($node, $node);
@@ -5511,20 +5838,55 @@ abstract class CompilerBase implements PropertyAccessContext
             if ($nativePresence !== null) {
                 return $nativePresence;
             }
+            if (!$getValue && $node instanceof Expr\Variable && is_string($node->name)
+                && $this->isNativeCallback($this->context->callbackSignatures[$this->escapeVarName($node->name)] ?? null)) {
+                return $this->nativeCallbackPresence($this->parseVariable($node), $op);
+            }
+            if (!$getValue && ($node instanceof Expr\PropertyFetch || $node instanceof Expr\StaticPropertyFetch)) {
+                if ($this->isNativeCallback($this->callbackPropertySignature($node))) {
+                    return $this->nativeCallbackPresence($this->nativeCallbackSlot($node), $op);
+                }
+                if (($key = $this->stdContainerOperand($node)) !== null) {
+                    $ref = $this->stdContainerRef($key);
+                    return match ($op) {
+                        self::OP_ISSET => "((void) $ref, true)",
+                        self::OP_EMPTY => "$ref.size() == 0",
+                        default => "$ref.size() != 0",
+                    };
+                }
+                if ($op !== self::OP_ISSET && ($access = $this->temporaryContainerAccess($node)) !== null) {
+                    return $this->withTemporaryContainer($access, fn(string $ref) =>
+                        $ref . ($op === self::OP_EMPTY ? '.size() == 0' : '.size() != 0'));
+                }
+            }
         }
         if ($op === self::OP_ISSET
             && ($directPresence = $this->parseDirectArrayPresence($node, $getValue)) !== null
         ) {
             return $directPresence;
         }
-        if ($op === self::OP_EMPTY && !$getValue && ($args = $this->getArrayProbeArguments($node)) !== null) {
-            return 'typephp_empty_dim(' . $args . ')';
+        if ($op === self::OP_EMPTY && !$getValue) {
+            if (($byte = $this->rowByteProbe($node, "return i < 0 || Z_STRVAL_P(field)[i] == '0';",
+                'typephp_empty_dim(base, key, offset)')) !== null) {
+                return $byte;
+            }
+            if (($args = $this->getArrayProbeArguments($node)) !== null) {
+                return $this->rowLookupPresence($node, true, 'typephp_empty_dim(' . $args . ')');
+            }
+        }
+        if (!$getValue && $op === self::OP_ISSET && $node instanceof Expr\PropertyFetch
+            && ($magic = $this->directMagicIsset($node)) !== null) {
+            return $magic;
         }
         if (!$getValue && ($op === self::OP_ISSET || $op === self::OP_EMPTY)
             && ($args = $this->propertyProbeArguments($node)) !== null) {
             return $op === self::OP_EMPTY
                 ? '!typephp_has_property(' . $args . ', php::PROP_EMPTY)'
                 : 'typephp_has_property(' . $args . ', php::PROP_ISSET)';
+        }
+        if (!$getValue && ($op === self::OP_ISSET || $op === self::OP_EMPTY)
+            && ($presence = $this->parseNestedFieldPresence($node, $op === self::OP_EMPTY)) !== null) {
+            return $presence;
         }
         if ($op === self::OP_ISSET
             && $node instanceof Expr\ArrayDimFetch
@@ -5555,9 +5917,10 @@ abstract class CompilerBase implements PropertyAccessContext
         if ($this->isVarExpr($expr)) {
             $nativeObject = $this->parseIdentifier($expr);
             if ($this->isNativeObjectVar($nativeObject)) {
+                $null = $this->nativeNull($this->getNativeObjectVarClass($nativeObject));
                 return match ($op) {
-                    self::OP_ISSET, self::OP_NOT_EMPTY => '(' . $nativeObject . ' != nullptr)',
-                    self::OP_EMPTY => '(' . $nativeObject . ' == nullptr)',
+                    self::OP_ISSET, self::OP_NOT_EMPTY => '(' . $nativeObject . ' != ' . $null . ')',
+                    self::OP_EMPTY => '(' . $nativeObject . ' == ' . $null . ')',
                     default => $fn . '(' . $this->parseExpr($expr) . ')',
                 };
             }
@@ -5574,10 +5937,11 @@ abstract class CompilerBase implements PropertyAccessContext
                 if ($op === self::OP_REFVAL) {
                     return $prop . '.toReference()';
                 }
-                if ($this->isNativeObjectClass($this->detectClassOfExpr($expr))) {
+                if ($this->isNativeObjectClass($class = $this->detectClassOfExpr($expr))) {
+                    $null = $this->nativeNull($class);
                     return match ($op) {
-                        self::OP_ISSET, self::OP_NOT_EMPTY => '(' . $prop . ' != nullptr)',
-                        self::OP_EMPTY => '(' . $prop . ' == nullptr)',
+                        self::OP_ISSET, self::OP_NOT_EMPTY => '(' . $prop . ' != ' . $null . ')',
+                        self::OP_EMPTY => '(' . $prop . ' == ' . $null . ')',
                         default => $fn . '(' . $prop . ')',
                     };
                 }
@@ -5592,7 +5956,8 @@ abstract class CompilerBase implements PropertyAccessContext
                         $this->fatalError($expr, 'Native static properties cannot be bound to PHP references');
                     }
                     if ($this->isNativeObjectClass($this->detectClassOfExpr($expr))) {
-                        return $op === self::OP_EMPTY ? "($prop == nullptr)" : "($prop != nullptr)";
+                        $null = $this->nativeNull($this->detectClassOfExpr($expr));
+                        return $op === self::OP_EMPTY ? "($prop == $null)" : "($prop != $null)";
                     }
                 }
                 if ($op === self::OP_REFVAL) {
@@ -5769,7 +6134,8 @@ abstract class CompilerBase implements PropertyAccessContext
         $current = $this->genTmpVarName();
         $class = $this->getNativeObjectVarClass($baseName);
         $code = '[&]() -> bool {' . PHP_EOL;
-        $code .= $this->getIndent() . 'auto *' . $current . ' = ' . $baseName . ';' . PHP_EOL;
+        $pointer = $this->normalizeNativeObjectValueExpr($base, $baseName);
+        $code .= $this->getIndent() . 'auto *' . $current . ' = ' . $pointer . ';' . PHP_EOL;
         $code .= $this->getIndent() . 'if (' . $current . ' == nullptr) { return ' . $nullResult . '; }' . PHP_EOL;
 
         $last = array_key_last($properties);
@@ -5808,8 +6174,16 @@ abstract class CompilerBase implements PropertyAccessContext
                 continue;
             }
 
-            if ($isNativePointer) {
-                $condition = '(' . $field . ($op === self::OP_EMPTY ? ' == ' : ' != ') . 'nullptr)';
+            if ($definition->stdContainer !== null) {
+                $condition = match ($op) {
+                    self::OP_ISSET => 'true',
+                    self::OP_EMPTY => $field . '.size() == 0',
+                    default => $field . '.size() != 0',
+                };
+            } elseif ($this->isNativeCallback($definition->callbackSignature)) {
+                $condition = $this->nativeCallbackPresence($field, $op);
+            } elseif ($isNativePointer) {
+                $condition = '(' . $field . ($op === self::OP_EMPTY ? ' == ' : ' != ') . $this->nativeNull($definition->class) . ')';
             } else {
                 $condition = $this->getChainedFunc($op) . '(' . $field . ')';
             }
@@ -5824,6 +6198,11 @@ abstract class CompilerBase implements PropertyAccessContext
         $native = $this->parseNativeObjectExplicitConversion($expr->expr, 'toArray');
         if ($native !== null) {
             return $native;
+        }
+        if (!$this->isWasiTarget() && $expr->expr instanceof Expr\Variable
+            && $this->isPureCompositionValue($expr->expr, Type::OBJECT)) {
+            $expr->setAttribute(self::ATTR_LOWERED_TYPE, Type::ARRAY);
+            return 'typephp_object_array(' . $this->parseExprAsValue($expr->expr) . ')';
         }
         return $this->convertArrayExpr($this->parseExprAsValue($expr->expr));
     }
@@ -5846,6 +6225,9 @@ abstract class CompilerBase implements PropertyAccessContext
     protected function parseCastDouble(Expr\Cast\Double $expr): string
     {
         $this->assertExprCanBeUsedAsValue($expr->expr, 'cast operand');
+        if (($cast = $this->tryFieldCast($expr->expr, Type::FLOAT, $expr)) !== null) {
+            return $cast;
+        }
         $native = $this->parseNativeObjectExplicitConversion($expr->expr, 'toFloat');
         if ($native !== null) {
             return $native;
@@ -5910,6 +6292,14 @@ abstract class CompilerBase implements PropertyAccessContext
      */
     protected function propertyNameToStr(NodeAbstract $node, bool $require = true, bool $literal = false): string
     {
+        // Numeric member names are strings. Passing an integer to attr()
+        // would select the overload reserved for declared property offsets.
+        if ($node instanceof Node\Scalar\String_ || $node instanceof Node\Scalar\Int_) {
+            return $this->getLiteralString((string) $node->value);
+        }
+        if ($node instanceof Expr && in_array($this->detectTypeOfExpr($node), [Type::INT, Type::FLOAT, Type::BOOL], true)) {
+            return 'php::toString(' . $this->parseIdentifier($node) . ')';
+        }
         if ($this->isIdExpr($node)) {
             $name = $this->parseIdentifier($node);
             return $literal ? $this->getLiteralString($name) : $this->genCharPtr($name, true);
@@ -5941,7 +6331,13 @@ abstract class CompilerBase implements PropertyAccessContext
 
     protected function isSameClassName(string $classA, string $classB): bool
     {
-        return strcasecmp(ltrim($classA, '\\'), ltrim($classB, '\\')) === 0;
+        $classA = ltrim($classA, '\\');
+        $classB = ltrim($classB, '\\');
+        if (strcasecmp($classA, $classB) === 0) {
+            return true;
+        }
+        return $this->usesThreads
+            && $this->canonicalThreadClass($classA) === $this->canonicalThreadClass($classB);
     }
 
     protected function isSameOrSubclassOf(string $class, string $parent): bool
@@ -6388,7 +6784,10 @@ abstract class CompilerBase implements PropertyAccessContext
             if ($this->context->getConstantLiteral($name) !== null) {
                 continue;
             }
-            if ($this->context->isNativeLocalClosure($name)) {
+            if ($this->context->isNativeLocalClosure($name)
+                || isset($this->context->nativeStackAliases[$name])
+                || !empty($this->context->nativeStackPromotions[$name]['repeated'])
+                || isset($this->context->getStdStorageInfo($name)['localMap'])) {
                 continue;
             }
             if (isset($this->context->arguments[$name])) {
@@ -6416,7 +6815,7 @@ abstract class CompilerBase implements PropertyAccessContext
                 } elseif ($type === Type::ARRAY) {
                     $code .= ' = php::Array::emptyValue()';
                 } elseif ($this->isNativeObjectVar($name)) {
-                    $code .= ' = nullptr';
+                    $code .= ' = ' . $this->nativeNull($this->getNativeObjectVarClass($name));
                 } elseif ($type === Type::INT or $type === Type::FLOAT or $type === Type::BOOL) {
                     $code .= ' = 0';
                 }
@@ -6458,11 +6857,9 @@ abstract class CompilerBase implements PropertyAccessContext
         }
         $code .= $this->genLocalVarDecl($this->context->localVars);
         foreach ($this->context->nativeStackPromotions as $promotion) {
-            $code .= $this->getIndent() . 'php::NativeStackSlot<'
-                . $this->getNativeObjectCppName($promotion['class']) . '> '
-                . $promotion['slot'] . '('
-                . $this->getNativeObjectDescriptorName($promotion['class']) . ');'
-                . PHP_EOL;
+            if (!$promotion['repeated']) {
+                $code .= $this->getIndent() . $this->nativeStackSlotDeclaration($promotion) . PHP_EOL;
+            }
         }
         foreach ($this->context->getLocalClassEntries() as $className => $entry) {
             $code .= $this->getIndent() . 'zend_class_entry *' . $entry . ' = '
@@ -6471,12 +6868,15 @@ abstract class CompilerBase implements PropertyAccessContext
         if ($this->context->nativeObjects !== []) {
             $rootSlots = [];
             foreach ($this->context->nativeObjects as $name => $_class) {
+                if ($this->isNativeEnum($_class)) {
+                    continue;
+                }
                 // `this_` and Native parameters are borrowed from a generated
                 // caller which already owns a root slot (nativeConstruct/
                 // nativeClone do the same for lifecycle callbacks). Only
                 // function-owned pointer slots must be registered here.
                 if ($name !== 'this_' && !$this->hasArgument($name) && $this->hasLocalVar($name)) {
-                    if (isset($this->context->nativeStackPromotions[$name])) {
+                    if (isset($this->context->nativeStackPromotions[$name]) || isset($this->context->nativeStackAliases[$name])) {
                         continue;
                     }
                     $rootSlots[] = '&' . $name;
@@ -6529,12 +6929,18 @@ abstract class CompilerBase implements PropertyAccessContext
         if ($this->shouldCheckClosureReturnType()) {
             return $this->genClosureCheckedReturn(self::VALUE_NULL);
         }
-        if ($this->functionDef->returnType === Type::VOID) {
+        if ($this->functionDef->returnType === Type::VOID || isset($this->functionDef->containerReturn['nativeResult'])) {
+            return '';
+        }
+        if ($this->isNativeCallback($this->functionDef->callbackReturn)) {
             return '';
         }
         if ($this->getNativeObjectReturnType($this->functionDef) !== null) {
             $class = $this->getReturnClass();
-            $pointerType = $this->getNativeObjectPointerType($class);
+            if ($this->isNativeEnum($class)) {
+                return $this->getIndent() . 'return ' . $this->requireNativeValue($class, $this->nativeNull($class)) . ';';
+            }
+            $pointerType = $this->getNativeStorageType($class);
             return $this->getIndent() . 'return static_cast<' . $pointerType . '>('
                 . 'php::nativeGcRequireObject(nullptr, "' . addslashes($class) . '"));';
         }

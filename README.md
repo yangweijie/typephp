@@ -2,7 +2,12 @@
 
 <div align="center">
 
-# TypePHP
+<h1>
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="typephp-logo.svg#dark">
+    <img src="typephp-logo.svg" width="300" alt="TypePHP">
+  </picture>
+</h1>
 
 **A native AOT compiler for PHP**
 
@@ -82,14 +87,20 @@ This two-phase design keeps multi-file and self-hosted builds deterministic.
   on numeric code.
 - **High-precision numerics** — `bigInt` (GMP), `decimal` (libmpdec), and
   `bigFloat` (MPFR), with typed operators and method APIs.
-- **Strongly-typed containers** — `std::array`, `std::vector`, `std::map`, and
-  `std::orderedMap` with compile-time element types; up to **10×** faster than
-  PHP arrays and on par with C++ `std::vector`.
+- **[Built-in generics](#3-generic-containers-and-callbacks)** — the compiler checks
+  key and value types in `std::map<string, int>` and callback signatures in `std::func<(string): int>`.
+- **[Asynchronous programming](#4-concurrent-tasks-with-async-and-await)** — start
+  a call or block with `async` and wait for one or more tasks with `await`.
+  TypePHP manages Swoole coroutines and the event loop.
+- **[Multithreading](#5-multithreading)** — launch a closure on a worker thread
+  with `std::thread()`, wait for completion and collect its result.
+- **[Native classes and functions](#6-native-classes-and-functions)** — mark a class
+  or standalone function with `#[Native]` and pass Native objects in typed containers.
 - **Universal methods** — call methods directly on primitives
   (`$s->upper()`, `$arr->contains()`, `$big->mul(2)`); statically-known calls
   are resolved directly at compile time.
-- **Mixed C++ / PHP** — call C++ functions from PHP (and vice versa) for
-  performance-critical kernels.
+- **[Mixing PHP and C++](#8-mixing-php-and-c)** — declare an API in `.stub.php`
+  and implement functions and methods in `.cpp`.
 - **Compile-time functions & keywords** — `std::any()`, `std::object()`,
   `std::ref()`, `std::expected()`, `std::unexpected()`, plus `toObject()`,
   `toInt()`, `toString()`, `toArray()` and friends.
@@ -213,6 +224,22 @@ php bin/tpc.php --help
 `PHPX_HOME` may point to a separate PHPX checkout or installation. `PHP_HOME`
 may point to the PHP embed prefix; it must contain `bin/php-config`, PHP headers,
 and `lib/libphp.so` on Unix-like systems.
+
+### Using the tpi installer
+
+On Linux and macOS, the `tpi` release asset (for example `tpi-linux-x64` or
+`tpi-darwin-arm64`) builds and installs PHP, common extensions, Swoole, PHPX,
+`phpy`, and `tpc` from source:
+
+```bash
+curl -fL https://github.com/swoole/typephp/releases/latest/download/tpi-linux-x64 -o tpi
+chmod +x tpi
+./tpi --dry-run
+./tpi
+```
+
+See the [tpi Installer Guide](docs/en/TPI_INSTALLER.md) for options, TUI keys,
+environment variables, and configuration details.
 
 ### PHP runtime selection
 
@@ -468,8 +495,8 @@ ahead-of-time compilation, but it also makes several deliberate restrictions:
   overflow and division behavior; `std::any()` erases one expression's type;
 - statically-known calls and properties are compiled directly, while supported
   dynamic operations use PHPX/Zend runtime fallbacks;
-- `.stub.php` files declare C++ or imported-library APIs and must contain empty
-  bodies; `#[Native]` classes are not permitted in stub files;
+- `.stub.php` files can declare functions, ordinary classes and `#[Native]` classes.
+  Leave function and method bodies empty. C++ or an external library supplies the implementation.
 - some highly dynamic reference, declaration, closure, and reflection patterns
   remain intentionally unsupported.
 
@@ -592,37 +619,175 @@ function main(): void
 See [High-precision types](docs/en/HIGH_PRECISION_TYPES.md) and
 [Native types](docs/en/NATIVE_TYPES.md).
 
-### 3. Strongly-typed containers
+### 3. Generic containers and callbacks
+
+This function takes a vector of strings and a callback, then returns a map of
+word lengths. The signature `std::func<(string): int>` requires a callback that
+takes one string and returns an integer.
 
 ```php
 <?php
 
+function wordLengths(
+    std::vector<string> $words,
+    std::func<(string): int> $measure
+): std::map<string, int> {
+    $lengths = std::map<string, int>();
+    foreach ($words as $word) {
+        $lengths[$word] = $measure($word);
+    }
+    return $lengths;
+}
+
 function main(): void
 {
-    $vector = std::vector<int>();
-
-    $vector[] = 1;
-    $vector[] = 2;
-    $vector[] = 3;
-
-    $sum = 0;
-    foreach ($vector as $value) {
-        $sum += $value;
-    }
-
-    echo $sum . "\n";       // 6
-    echo $vector[1] . "\n"; // 2
-
-    // key-value map with fixed key/value types
-    $map = std::orderedMap<string, int>();
-    $map["a"] = 1;
-    $map["b"] = 2;
+    $words = std::vector<string>(['hello', 'TypePHP']);
+    $lengths = wordLengths($words, fn(string $s): int => strlen($s));
+    echo $lengths['hello'], ' ', $lengths['TypePHP'], "\n"; // 5 7
 }
 ```
 
-See [Std containers](docs/en/STD_CONTAINERS.md).
+All six containers require explicit type arguments. Put `<` immediately after
+the name. Use the same syntax for constructors, parameters, properties and
+return types.
 
-### 4. Universal methods
+- `std::array<int, [3, 4]>` has three rows and four columns. A `std::vector<int>` can grow.
+- `std::map<string, int>` supports key lookup. A `std::orderedMap<string, int>` iterates in key order.
+- `std::list<int>` and `std::dict<string, int>` use PHP arrays and retain copy-on-write semantics when passed by value.
+
+### 4. Concurrent tasks with async and await
+
+Async programs require `bin` mode with the Embed SAPI and **Swoole 6.3.0 or
+later** loaded in the target runtime. TypePHP runs `main()` in a coroutine and
+starts the event loop automatically.
+
+```php
+<?php
+
+function lookup(int $id): string
+{
+    usleep(1000); // Simulate waiting for I/O.
+    return 'user-' . $id;
+}
+
+function main(): void
+{
+    $first = async lookup(1);
+    $id = 2;
+    $second = async {
+        return strtoupper(lookup($id));
+    };
+
+    await $first, $second;
+    echo $first, ' ', $second, "\n"; // user-1 USER-2
+}
+```
+
+`async` starts a task and returns a `Std\Promise`. The block captures `$id` by
+value. The `await` statement accepts simple variables and replaces each Promise
+with its result. Catch recoverable exceptions inside each task. An uncaught
+task exception terminates the process.
+
+Use `std::chan()` to pass data between tasks or `std::latch()` to collect results
+by key. For network services, see the examples for [`std::socket()`](tests/compiler/async/socket.phpt)
+and [`std::router()`](tests/compiler/async/router.phpt).
+
+The generics and async examples use TypePHP AOT syntax. Save either example as
+`example.php` and run `php bin/tpc.php example.php -r` from the repository root.
+
+### 5. Multithreading
+
+`std::thread()` starts a worker thread that runs a closure once in its own PHP
+request. Start both workers before waiting for either one so they can compute
+their squares in parallel. The main thread adds the results.
+
+```php
+<?php
+function main(): void
+{
+    $threads = [];
+    foreach ([3, 4] as $n) {
+        $threads[] = std::thread(static fn(int $x) => $x * $x, $n);
+    }
+
+    $sum = 0;
+    foreach ($threads as $thread) {
+        if (!$thread->join() || $thread->getExitStatus() !== 0) {
+            throw new RuntimeException('Worker failed');
+        }
+        $sum += $thread->getResult();
+    }
+    echo $sum, "\n"; // 25
+}
+```
+
+- Write `fn` or `function` directly as the first argument. The remaining arguments
+  are positional. `join()` waits for the worker and `getResult()` reads its return value.
+- Ordinary arguments and captures are copied. Capturing with `use (&$x)` is forbidden.
+  Use `Std\Thread\Atomic` for shared counts and `Std\Thread\Queue` for messages.
+- Build a `bin` target with Embed SAPI. Both the target PHP SDK and PHPX need ZTS.
+  Load Swoole 6.3.x (at least 6.3.2) built with `--enable-swoole-thread` in the target runtime.
+
+Save as `workers.php` and run `php bin/tpc.php workers.php --job 1 --run` from the
+repository root. `--job 1` controls build concurrency. The program still starts two
+workers at runtime. See the [thread design (Chinese)](docs/zh-cn/STD_THREAD_DESIGN.md).
+
+### 6. Native classes and functions
+
+Mark a class with `#[Native]` to generate a C++ class with instance and static
+methods. A standalone function can also use `#[Native]` for calls resolved at
+compile time. Keep `main()` as an ordinary function so it can initialize the Zend
+execution stack.
+
+```php
+<?php
+#[Native]
+class Counter
+{
+    public int $value = 0;
+
+    public static function create(int $start): Counter
+    {
+        $counter = new Counter();
+        $counter->value = $start;
+        return $counter;
+    }
+
+    public function add(int $step): int
+    {
+        $this->value += $step;
+        return $this->value;
+    }
+}
+
+#[Native]
+function snapshot(std::map<string, Counter> $items): std::map<string, Counter>
+{
+    return $items;
+}
+
+function main(): void
+{
+    $items = std::map<string, Counter>();
+    $items['visits'] = Counter::create(40);
+    $copy = snapshot($items);
+    $copy['visits']->add(2);
+    $copy->clear();
+    echo $items['visits']->value, "\n"; // 42
+}
+```
+
+Save as `counter.php` and run `php bin/tpc.php counter.php --job 1 --run`.
+`snapshot()` takes the map by C++ reference and returns a separate map by value.
+Both entries point to the same `Counter`. Adding 2 through the copy changes the
+original object. Clearing the copy leaves the original entry intact.
+
+Native functions, instance methods and static methods can take and return Native
+objects and typed containers of those objects. Match the full generic type at
+each call. Keep these values out of `var`, globals and dynamic calls. See
+[Native classes](docs/en/NATIVE_CLASS_OBJECT.md) and [generics](docs/en/GENERICS.md).
+
+### 7. Universal methods
 
 ```php
 <?php
@@ -647,40 +812,78 @@ Method calls on primitives are resolved at compile time into direct C/C++
 function calls — no vtable lookup, no reflection, no runtime dispatch. See
 [Universal methods](docs/en/UNIVERSAL_METHODS.md).
 
-### 5. Mixed C++ / PHP
+### 8. Mixing PHP and C++
 
-Write performance-critical kernels in C++ and call them from PHP:
+Create a `mixed/` directory in the repository root and save these three files
+together. When you compile the directory, tpc reads the declarations, generates
+headers and links the C++ implementation into the program.
 
-```cpp
-// math.cpp
-#include <phpx.h>
-
-using namespace php;
-
-Int php_fast_sum(Int a, Int b) {
-    return a + b;
-}
-```
+**1. Declare the API in `mixed/api.stub.php`.** Leave function and method bodies
+empty. `CxxInclude` adds a header. `CxxType` gives `Label` a `std::string` field
+that only C++ can access directly.
 
 ```php
 <?php
-// math.stub.php — declares the C++ function signature
+#[Native]
 function fast_sum(int $a, int $b): int {}
+
+#[Native]
+#[CxxInclude(["<string>"])]
+class Label
+{
+    #[CxxType("std::string")]
+    private $text = "TypePHP";
+
+    public function length(): int {}
+}
 ```
+
+**2. Implement the API in `mixed/api.cpp`.** The global function `fast_sum` maps
+to `php_fast_sum` and PHP `int` maps to `php::Int`. Include the generated
+`php_label.h` and match its constructor and method declarations.
+
+```cpp
+#include <phpx.h>
+#include <php_label.h>
+
+php::Int php_fast_sum(php::Int a, php::Int b)
+{
+    return a + b;
+}
+
+php_label::php_label() = default;
+
+php::Int php_label::length()
+{
+    return static_cast<php::Int>(text.size());
+}
+```
+
+**3. Call the API from `mixed/main.php`.** Use the declared PHP names.
+The `length()` method returns the number of bytes in the string.
 
 ```php
 <?php
 function main(): void
 {
-    echo fast_sum(3, 4) . "\n";  // 7
+    $label = new Label();
+    echo fast_sum(3, 4), "\n"; // 7
+    echo $label->length(), "\n"; // 7
 }
 ```
 
-Add `math.cpp`, `math.stub.php`, and the calling PHP source to the same project
-configuration. The `php_` C++ symbol prefix is the TypePHP callable ABI; stub
-functions provide type metadata only and must not contain an implementation.
+```bash
+php bin/tpc.php mixed --output mixed-app --job 1 --run
+```
 
-See [Mixed C++/PHP](docs/en/MIXED_CPP_PHP.md).
+For ordinary typed properties, declare a `#[Native]` class in the stub with a
+property such as `public int $value = 0;` and implement its methods in C++.
+Use `#[CxxType]` to store a C++ field or `#[CxxExtends]` to inherit from one
+C++ base class. Either declaration selects the C++ Native Class model, which
+makes the class implicitly `final`.
+
+See [Mixed C++/PHP](docs/en/MIXED_CPP_PHP.md) and
+[C++ Native Classes](docs/en/CXX_NATIVE_CLASS.md).
 
 ## Benchmark
 
@@ -870,6 +1073,7 @@ rules and a PHPT whenever runtime output or diagnostics are observable.
 
 - [TypePHP glossary](docs/en/GLOSSARY.md) — classes, objects, containers and runtime terminology
 - [Quick Start](docs/en/QUICKSTART.md) — minimal compilation flow
+- [tpi Installer Guide](docs/en/TPI_INSTALLER.md) — install PHP, PHPX, Swoole, phpy, and `tpc`
 - [Embedded PHP dependencies](docs/en/EMBEDDED_FILES.md) — package Composer vendor and runtime resources in an executable
 - [Change log](CHANGELOG.md) — breaking changes and pre-1.0 upgrade notes
 - [Compilation modes](docs/en/COMPILATION_MODES.md) — `bin`, `ext`, `lib`
@@ -877,6 +1081,11 @@ rules and a PHPT whenever runtime output or diagnostics are observable.
 - [Incompatible PHP features](docs/en/INCOMPATIBLE_PHP_FEATURES.md) — current limits
 - [Native types](docs/en/NATIVE_TYPES.md) — native scalar types
 - [High-precision types](docs/en/HIGH_PRECISION_TYPES.md) — BigInt / Decimal / BigFloat
+- [Built-in generics](docs/en/GENERICS.md) — containers, parameters, properties, return types and callback signatures
+- [Async programming (Chinese)](docs/zh-cn/ASYNC.md) — tasks, channels, latches, sockets and HTTP routes
+- [Multithreading (Chinese)](docs/zh-cn/STD_THREAD_DESIGN.md) — thread entry points, data transfer and synchronization
+- [Native classes](docs/en/NATIVE_CLASS_OBJECT.md) — typed objects and containers
+- [C++ Native Classes](docs/en/CXX_NATIVE_CLASS.md) — C++ fields, constructors and inheritance
 - [Std containers](docs/en/STD_CONTAINERS.md) — strongly-typed containers
 - [Universal methods](docs/en/UNIVERSAL_METHODS.md) — compile-time method resolution
 - [Compile-time functions](docs/en/COMPILE_TIME_FUNCTIONS.md) — `std::any()`, `std::ref()`, `std::expected()`, …

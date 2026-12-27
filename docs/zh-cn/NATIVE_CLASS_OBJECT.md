@@ -20,7 +20,7 @@ Native Class Object 面向少量要求极致性能的场景。它只允许在静
 ## 2. 设计目标
 
 1. 属性具有固定内存布局，可以直接访问 C++ 字段。
-2. 方法继续编译为现有 `php_*` C++ 自由函数，第一个参数是具体 Native struct 的 `this_`。
+2. 实例方法编译为 C++ 成员函数，静态方法编译为无需接收者的 C++ `static` 成员函数。
 3. 不生成 `zend_class_entry`、Zend object handlers 和 Zend 方法包装函数。
 4. 不执行 `zend_call_function()`，不经过 ZendVM 动态分派。
 5. 对象句柄只占一个机器字，不使用 `std::shared_ptr` 和原子引用计数。
@@ -80,8 +80,35 @@ class Child extends Base {}
 ```
 
 `#[Native]` 是 Native Class Object 的正式显式声明方式。未使用该注解的普通 class 继续进入现有 ZendVM Object 编译流程。
-该注解只能用于具名 `class`；Interface、Trait 与 Enum 均不能声明为 Native。Trait 仍可由
-Native Class 在 convert 阶段注入，但 Trait 自身不形成 Native runtime 类型。
+该注解可以用于具名类、[原生枚举](NATIVE_ENUM.md) 和具名函数。接口和 Trait 不能声明为 Native。Native 类可以使用 Trait 及其静态方法。
+
+### 静态方法与 Native 函数
+
+```php
+#[Native]
+class Scale
+{
+    public static function twice(int $value): int
+    {
+        return $value * 2;
+    }
+}
+
+#[Native]
+function calculate(int $n): int
+{
+    return Scale::twice($n);
+}
+
+function main(): void
+{
+    echo calculate(21); // 42
+}
+```
+
+TPC 在编译期解析 `Scale::twice()`、`self::` 和 `parent::`，并检查访问权限和参数。静态方法中不能使用 `$this`。不支持 `static::` 延迟静态绑定和动态方法名。
+
+即使参数和返回值全是标量，`#[Native]` 函数也直接通过 C++ 调用。TPC 不生成 Zend 包装函数，也不向 Zend 函数表注册它。`function_exists('calculate')` 和 `is_callable('calculate')` 都返回 `false`。编译器会拒绝转换为 Zend 闭包、生成器和需要动态分派的参数解包。全局 `main()` 必须保留普通函数入口，以初始化 Zend 调用栈。
 
 ## 5. 生成的 C++ 结构
 
@@ -91,9 +118,8 @@ Native Class 在 convert 阶段注入，但 Trait 自身不形成 Native runtime
 struct php_app__point {
     php::Float x;
     php::Float y;
+    php::Float length();
 };
-
-php::Float php_app__point__length(php_app__point &this_);
 ```
 
 没有父类、子类和 override method 的 Native Class 不包含：
@@ -105,10 +131,11 @@ php::Float php_app__point__length(php_app__point &this_);
 - Zend object header。
 - 属性名称表和方法名称表。
 
-不参与 override 分派时，Native struct 只包含字段，不生成 C++ 成员函数。PHP 源码中的实例方法继续沿用 TypePHP 当前的函数式 ABI：
+实例方法的定义与调用使用 C++ 接收者。
 
 ```cpp
-php::Float php_app__point__length(php_app__point &this_) {
+php::Float php_app__point::length() {
+    auto &this_ = *this;
     return php::fn::sqrt(this_.x * this_.x + this_.y * this_.y);
 }
 ```
@@ -116,18 +143,10 @@ php::Float php_app__point__length(php_app__point &this_) {
 调用生成：
 
 ```cpp
-php_app__point__length(*point);
+point->length();
 ```
 
-调用方在解引用前完成一次 null 检查，`php_*` 方法函数内部可以假设 `this_` 有效。普通实例方法统一使用可写的 `native_struct &this_`，不因方法体是否修改属性而产生不同 ABI。
-
-这个规则带来以下收益：
-
-- 完全复用当前 `php_*` 方法符号命名与 Native Call 机制。
-- 参数求值顺序、默认参数、类型检查和异常边界继续走现有函数生成逻辑。
-- 不参与继承分派的 Native struct 不包含 vtable 或成员函数声明。
-- 所有 Native struct 可以先完成前置声明和字段定义，再统一生成方法函数。
-- Getter、Setter、Property Hook 和魔术方法可以统一 lowering 为同类自由函数。
+调用方在解引用前检查可能为空的接收者。`php_scale::twice(21)` 这样的静态调用无需接收者，也不占用虚函数槽。两种调用都沿用相同的参数求值顺序、默认值和类型检查规则。
 
 Native 方法不生成 Zend method wrapper，也不注册到 ZendVM。普通 PHP class 与 Native Class 的 `php_*` 符号仍必须进入现有编译符号冲突检测。
 
@@ -245,7 +264,7 @@ final class InvalidContext
 | `int` | `php::Int` | 原生值字段 |
 | `float` | `php::Float` | 原生值字段 |
 | `int8` / `int16` / `int32` | `int8_t` / `int16_t` / `int32_t` | 按指定位宽存储；表达式类型仍为 `php::Int` |
-| `uint8` / `uint16` / `uint32` | `uint8_t` / `uint16_t` / `uint32_t` | 按指定位宽存储；表达式类型仍为 `php::Int` |
+| `uint8` / `uint16` / `uint32` / `uint64` | `uint8_t` / `uint16_t` / `uint32_t` / `uint64_t` | 按指定位宽存储；表达式类型仍为 `php::Int` |
 | `float32` | `float` | 4 字节存储；表达式类型仍为 `php::Float` |
 | `string` | `php::Str` | TypePHP 当前使用的 PHPX RAII 字符串类型 |
 | `array` | `php::Array` | PHPX RAII 数组，保留 PHP COW 语义 |
@@ -260,20 +279,17 @@ final class InvalidContext
 
 `string`、`array`、Zend Object、Stream 和 mixed 字段仍然直接位于 C++ `struct` 的固定偏移处。它们持有的底层 zval 或 zend 对象由 PHPX RAII 类型管理，但属性读取不需要属性哈希表、object handler 或 ZendVM 分派。
 
-定宽标量名称只适用于 Native Class 属性，用于选择字段存储，不会引入新的 PHP 表达式类型。布局仍遵循 C++ 的自然对齐和尾部填充，TypePHP 不生成 packed class。仅包含标量字段且没有多态机制的 Native Class，其 payload 布局和尺寸与生成的 C++ class 一致；Native Heap 的 GC header 位于 payload 之前，不计入 C++ 对象尺寸。
+定宽类型只允许用于原生类属性（包括构造函数提升的属性）、[C++ Std 容器](STD_CONTAINERS.md)和[容器算法的直接内联闭包](STD_CONTAINERS.md#显式指定位宽)。普通类属性、常规函数和方法的独立参数及返回值、`std::func` 签名、`std::thread()` 入口均禁止使用定宽类型。定宽属性必须直接声明，不能组合为可空或复合类型。定宽整数和 `float32` 在 PHP 表达式及 ZendVM 边界分别使用 `int` 和 `float`，赋值或复制时可能发生溢出、符号变化或精度丢失，开发者须自行保证正确性。布局仍遵循 C++ 的自然对齐和尾部填充，TypePHP 不生成 packed class。仅包含标量字段且没有多态机制的 Native Class，其 payload 布局和尺寸与生成的 C++ class 一致；Native Heap 的 GC header 位于 payload 之前，不计入 C++ 对象尺寸。
+
+定宽整数的复合赋值与普通表达式使用相同的有符号 `int` 运算。原生类的实例属性、静态属性和 Std 容器元素都会先按 `int` 计算，再将结果转换为声明的存储类型。例如，`uint64` 属性 `$item->id` 的值为 `7` 时，执行 `$item->id %= -3` 得到 `1`，与 `$item->id % -3` 相同。写回时仍可能发生截断、溢出或符号变化。参见[定宽复合运算回归](../../tests/compiler/native-class/fixed-width-compound.phpt)。
+
+`uint64` 字段存为 `uint64_t`，但 `php::Int` 是有符号 64 位整数，无法无损表达 `[2^63, 2^64 - 1]` 区间的 PHP 表达式，且负数写入无符号字段后按二进制补码回读会得到负值。溢出、截断和符号解释的风险由开发者自行承担；需要完整无符号 64 位语义时请使用其他存储方案。
 
 PHP 本身不允许将 `resource` 写成属性类型；TypePHP 中的 stream resource 应使用已有的 `Stream` 伪类型声明。`void`、`never`、`callable` 等 PHP 本身禁止用于属性声明的类型，在 Native Class 中同样禁止。
 
-以下类型不能用于 Native Class 实例属性：
+Native Class 的实例可直接持有 `std::array`、`std::vector`、`std::map` 和 `std::orderedMap`。每个实例独立初始化这些 C++ 字段。定长数组使用元素类型的初始值，其他容器初始为空。容器属性不能声明默认值、挂接属性钩子、整体替换、绑定引用或 `unset`。可以读写下标、调用 `clear()`、使用 `count()` 和按值遍历。克隆会复制容器，里面的对象仍指向原对象。
 
-- `Box`
-- `std\array`
-- `std\vector`
-- `std\map`
-- `std\orderedMap`
-- 后续增加的其他 Std Container 类型
-
-这些类型具有独立的泛型布局、引用或所有权语义，将它们嵌入 Native Class 会显著扩大首版类型组合和生命周期分析范围。开发者可以使用普通 PHP `array` 字段；PHP array 中仍然不能保存 Native Object，因为 Native Object 没有 `zval` 表示。
+属性和容器元素都能保存 Zend Object。实例属性仍禁止声明为 `Box`。PHP 数组、Box 和动态调用不能接收 Native Object。
 
 例如：
 
@@ -492,7 +508,7 @@ static void trace_a(void *ptr, NativeMarkVisitor &visitor) {
 
 `php::Str`、`php::Array`、`php::Object`、`php::Var` 和 Stream 字段由 Zend 引用计数管理，但它们不能反向保存 Native Object，因此无需由 Native GC 深入扫描。
 
-禁止 Native Object 进入 PHP Array、Box 和 Zend Object，是保证 Native 对象图封闭且可精确遍历的重要条件。局部和 Native Class 静态属性中的 Std Container 是例外。当元素类型明确写成 Native Class 时，容器直接保存 typed Native pointer，并由独立的容器 Root Frame 在 GC 标记阶段遍历其当前元素。该 Root Frame 跟踪容器而不是元素地址，因此 vector/map 扩容搬迁不会产生悬空 root。
+Native GC 从局部容器和静态容器各自登记的根开始追踪。实例容器随其所属对象一起扫描，不单独登记根。标记阶段遍历容器的当前元素，包括多维数组中的指针。容器扩容不会使根失效，失去外部引用的循环也能被回收。
 
 ### 8.3 Root 管理
 
@@ -558,18 +574,35 @@ A/B 相互引用但无法从任何 root 到达时，两者都会在同一次 swe
 5. Native Object 本身不能进入 ZendVM，但用户 `__destruct()` 可以把 `$this` 保存到另一个 Native root，使对象在 finalization 期间复活；对象的 finalized 状态保证用户析构最多执行一次。
 6. finalizer 完成后重新扫描 roots；用户 `__destruct()` 与实际 C++ 字段析构分离，只有未复活对象才执行 C++ destroy 和存储释放。
 
-### 8.6 后续栈分配优化
+### 8.6 局部对象的栈分配
 
-当逃逸分析能够证明对象不会离开当前函数时，可以直接栈分配：
+编译器会检查形如 `$point = new Point(...)` 的局部赋值。如果对象只用来读写属性或调用不会泄露 `$this` 的方法，编译器可以用 PHPX 的 `NativeStackSlot` 保存对象。栈上的对象本身不进入 Native Heap。槽通过类型描述符向 GC 报告指向其他 Native Object 的引用。
 
-```cpp
-php_app__point point_storage;
-auto *point = &point_storage;
+循环中的对象还需要满足更严格的条件。例如下面的 `$point` 每轮都重新构造，所有访问都发生在本轮构造成功之后。
+
+```php
+foreach ($rows as $row) {
+    $point = new Point((int) $row[0], (int) $row[1]);
+    $sum += $point->sum();
+}
 ```
 
-栈分配属于后续优化，不应成为首版正确性依赖。返回值、写入另一个 Native Object 属性或传给未知函数的对象均视为逃逸。
+- 循环内的优化仅适用于实例字段都是整数、浮点数或布尔值的小型对象。编译器为每个函数新增的循环栈槽预留合计 1 KiB 的估算预算。
+- 栈槽和指针都在赋值所在的代码块内声明。每次执行都初始化默认值，保留构造异常处理。离开代码块时自动释放栈槽，包括 `continue`、`break` 和异常退出。
+- 如果需要读取上一轮的对象、循环结束后继续访问、捕获对象、传给未知函数，或构造失败后仍需读取旧对象，编译器保留堆分配。带析构函数、属性钩子或继承自其他 Native Class 的对象也保留堆分配。
+- 非空检查可以独立消除。即使对象留在堆上，只要编译器证明所有成员访问都发生在同一次成功赋值后且局部变量没有被重新绑定，就能直接访问成员。
 
-栈上 Native Object 本身不加入 Native Heap，但如果包含 Native 指针字段，GC root descriptor 必须能够遍历该栈对象的对外引用。
+编译器也会检查临时对象和局部别名。例如 `(new Point($x, $y))->sum()` 和先赋给局部变量再调用方法，可以使用相同的栈分配策略。临时对象与循环内的局部对象共享每个函数的 1 KiB 预算。局部别名必须在同一轮构造成功后赋值，所有使用也必须在该次赋值的作用域内。只要有一个别名可能逃逸，原对象就保留在堆上。
+
+直接返回标量属性或把它按值传给已解析的标量参数，不会泄露对象地址。同一文件内的普通函数如果只读取该对象的标量字段，编译器还可以让最后一个位置参数借用对象。引用参数、可能保存对象的调用和无法确定的调用继续使用堆分配。
+
+#### 简单对象的构造
+
+对于只有整数、浮点数、布尔值实例字段的类，如果没有构造函数，或构造函数只是把标量参数和字面量赋给字段，编译器可以省去构造保护。构造参数提升也适用。字段仍按声明初始化，实参表达式仍按原有规则求值，求值失败时异常照常传播。
+
+编译器必须证明构造过程不会抛出异常、触发 GC 或向外部暴露 `$this`。继承、属性钩子、析构函数、引用参数和构造中的函数调用都会保留完整保护。PHPX 只对编译器明确标记的具体类型启用优化，单凭 C++ 的 `noexcept` 声明无法判断构造过程是否会触发 GC。
+
+栈上的纯标量对象没有需要追踪的子对象，可以省去根登记。逃逸到函数外的对象仍在 Native Heap 上分配，只省去构造期间的临时根和异常保护。分配本身仍可能触发回收，回收期间产生的异常照常传播。
 
 ### 8.7 Request Shutdown
 
@@ -740,24 +773,13 @@ PHPX 的 Native GC adapter 负责类型 descriptor、root frame、C++ 析构回�
 - 循环对象与普通不可达对象使用同一算法回收。
 - 收集完成后使用存活字节数计算下一次阈值。
 
-首版采用以下固定默认值：
+第一次分配将使 Native Heap 超过 1 MiB 时，运行时先执行一次完整回收，根据回收前后的字节数判断对象的存活情况。
 
-- 首次收集阈值：16 MiB。
-- 收集后的最低阈值：1 MiB。
-- 存活堆增长比例：50%。
-- 下一次收集阈值：`max(1 MiB, liveBytes + liveBytes * 50%)`。
+- 若存活字节数不超过回收前的 1/16，直接采用常规阈值 `max(1 MiB, liveBytes + liveBytes * 50%)`。
+- 若超过 1/16，仅将下一次阈值提高到至少 16 MiB，减少启动时对增长中对象图的反复扫描。
+- 此后每次回收都采用常规阈值。析构期间新建且受保护的对象也计入存活字节数。
 
-自适应增长策略沿用 Wren 的成熟设计；TypePHP 将首次阈值设为更规整的 16 MiB。
-阈值会随每轮收集后的实际存活字节数自动伸缩，
-但不读取 PHP `memory_limit`、主机物理内存或容器内存。PHP `memory_limit` 面向
-Zend 请求内存，常见的 128 MiB 默认值不能代表常驻 TypePHP 程序的 Native Heap
-预算；按主机内存同比放大阈值也会使相同程序在不同机器上表现不稳定。
-
-16 MiB 只表示首次触发完整收集前允许的累计 Native allocation，并不是预留或立即
-申请 16 MiB。1 MiB 下限避免小型存活集反复触发 stop-the-world 收集；50% headroom
-在扫描 CPU 与额外内存之间采取比 Go 默认 100% 更保守的折中，因为首版 collector
-是单线程 stop-the-world，而不是并发 collector。后续只能依据 TypePHP 的真实分配率、
-存活率、暂停时间和峰值内存 benchmark 调整这些内部常量，不开放语言级 GC 调参接口。
+阈值是触发回收的条件，不会预留内存。它与 PHP 的 `memory_limit` 和主机内存大小无关。程序不能依赖具体的回收轮次或析构时机。
 
 选择 stop-the-world 而不是增量 GC 的主要原因，是 TypePHP 程序中的对象传递、字段赋值和引用更新可能非常密集。增量三色 GC 必须在 marking 期间维持颜色不变量，从而在 Native 指针字段写入路径增加 write barrier。即使 barrier 的正常路径只有一次分支，它仍会影响最重要的高频路径。
 
@@ -818,8 +840,11 @@ $point->toRef();                        // FatalError
 php_app__point *php_create_point();
 ```
 
-非 nullable class 参数在函数入口执行一次空指针检查。确定非空的成员访问不应重复检查。
-nullable class 必须使用 `?Point`，使用相同指针表示，`nullptr` 表示 `null`。
+PHP 实现的非空对象参数在函数入口检查。外部 C++ 实现由调用方检查参数和返回值。已证明非空的成员访问无需重复检查。
+
+继承时，方法可以放宽参数的可空性、收窄返回值的可空性。可读写属性必须保持父类的可空性。直接写 `null` 到非空属性会编译报错。间接写入空指针会在写入前抛出 `Error`，右值只求值一次，原值不变。参见[非空约束回归](../../tests/compiler/native-class/non-null-contracts.phpt)。
+
+可空类型必须显式写为 `?Point`，底层仍使用指针，`nullptr` 表示 `null`。
 `Point $value = null` 这种隐式 nullable 声明不支持，必须写为 `?Point $value = null`。
 `Point|null`、其他 union/intersection、Native variadic 参数以及 Native 引用返回均不支持。
 参数和返回值必须显式声明具体 Native Class（或其 nullable 形式），不能通过 `mixed`、
@@ -847,6 +872,105 @@ function maybeBar(?Point $point): void
 语句前拒绝 `nullptr`；`maybeBar()` 接受 `nullptr`。这项入口保证只约束传入时的值，
 函数内部仍可把自己的局部指针槽重新赋为 `null`，且不会改变调用者的变量槽。
 
+### 9.1 Native 调用验证
+
+**Native Object 及包含它的四种 Std 容器都可以作为参数和返回值。** 容器参数按引用传递，容器返回值按值复制。
+
+| 实现与调用形式 | 对象参数 | 对象返回值 | 容器参数 | 容器返回值 |
+| --- | --- | --- | --- | --- |
+| PHP `#[Native]` 函数 | 通过 | 通过 | 通过 | 通过 |
+| PHP Native 实例方法 | 通过 | 通过 | 通过 | 通过 |
+| PHP Native 静态方法 | 通过 | 通过 | 通过 | 通过 |
+| C++ `#[Native]` 函数 | 通过 | 通过 | 通过 | 通过 |
+| 普通 Native stub 实例方法 | 通过 | 通过 | 通过 | 通过 |
+| 普通 Native stub 静态方法 | 通过 | 通过 | 通过 | 通过 |
+| C++ Native Class 实例方法 | 通过 | 通过 | 通过 | 通过 |
+| C++ Native Class 静态方法 | 通过 | 通过 | 通过 | 通过 |
+
+容器两列逐一验证了 `std::vector<Item>`、`std::array<Item, [2]>`、`std::map<string, Item>` 和 `std::orderedMap<string, Item>`。四种结果一致。`std::list<Item>` 和 `std::dict<string, Item>` 底层使用 PHP 数组，不能容纳 Native Object，参数和返回值均不可用。
+
+- **通过** 表示在 WSL Ubuntu 24.04、GCC 13.3、PHP 8.5.13 下编译、链接并运行。两轮分别使用普通 Native 类和含 `#[CxxType]` 字段的 C++ Native 类作为 `Item`。每轮检查 8 种调用的对象往返和 32 种容器参数、返回值组合。
+- **容器参数** 使用 C++ 引用，例如 `php::StdMap<php::Str, php_item *> &`。类型必须完全一致。调用方保留所有权，C++ 实现不得在调用结束后继续保存或使用该引用。
+- **容器返回值** 必须在 `#[Native]` 函数或 Native 类的方法上显式声明。容器种类、键类型、元素类及定长数组的各维大小必须完全匹配。
+
+下面的实例方法将同一个 Map 传给静态方法，静态方法再传给 Native 函数。各层都返回 Map 中的对象。运行后两次输出 `int(42)`。
+
+```php
+<?php
+#[Native]
+class Item
+{
+    public int $value = 0;
+}
+
+#[Native]
+function lookup(std::map<string, Item> $items): Item
+{
+    return $items['user'];
+}
+
+#[Native]
+class Catalog
+{
+    public function put(std::map<string, Item> $items, Item $item): Item
+    {
+        $items['user'] = $item;
+        return self::get($items);
+    }
+
+    public static function get(std::map<string, Item> $items): Item
+    {
+        return lookup($items);
+    }
+}
+
+function main(): void
+{
+    $items = std::map<string, Item>();
+    $catalog = new Catalog();
+    $item = new Item();
+    $result = $catalog->put($items, $item);
+    $result->value = 42;
+    var_dump($items['user']->value, $item->value);
+}
+```
+
+### 9.2 容器按值返回
+
+沿用上例的 `Item`。向副本添加、替换或删除元素不会改变源容器。两个容器内指向同一对象的元素共享属性修改。
+
+```php
+#[Native]
+function snapshot(std::map<string, Item> $items): std::map<string, Item>
+{
+    return $items;
+}
+
+function inspect(Item $item): void
+{
+    $source = std::map<string, Item>();
+    $source['user'] = $item;
+    $copy = snapshot($source);
+    $copy['user']->value = 42;
+    $source->clear();
+    var_dump(count($source), count($copy), $item->value);
+    // int(0), int(1), int(42)
+}
+```
+
+调用方先分配结果容器并登记 `NativeContainerRootFrame`，再通过隐藏的 C++ 输出引用接收结果。返回过程保留对象身份，不克隆 Native 对象。TPC 为 PHP 实现生成以下代码。
+
+| 返回来源 | 生成的 C++ 示例 | 成本 |
+| --- | --- | --- |
+| 函数顶层退出时独占的 Vector、Map 或 OrderedMap | `typephp_result = std::move(items_ref);` | 转移底层存储，通常为 O(1) |
+| 顶层直接返回另一个调用 | `php_build(typephp_result, item);` | 复用调用方结果槽，中间层不复制元素 |
+| 借入参数或对象属性 | `typephp_result = items_ref;` | O(n)，复制容器条目，保留源容器 |
+| 定长 Array | `typephp_result = grid_ref;` | O(n)，内嵌存储逐项赋值 |
+
+`try` 中的返回值在进入 `finally` 前单独保存，清理代码仍可读写源容器。若继续返回，动态容器的快照可以移动到结果槽。若嵌套调用可能抛出异常，TPC 使用独立的临时结果，调用成功后才交给外层，避免 `catch` 返回时混入先前写入的条目。
+
+用新的函数顶层局部变量接收结果，或直接将结果传给签名匹配的参数、从另一 Native 函数返回。整个过程保持静态类型，不经过 Box 或 ZendVM。参见[运行测试](../../tests/compiler/native-class/container-returns.phpt)和[强制 GC 测试](../../phpunit/code/incremental-declarations/cxx-native/consumer.php)。
+
 ## 10. ZendVM 边界
 
 Native Object 没有对应的 `zval` 表示，因此只能传给明确接受相同 Native Class或其 Native 基类的参数。Interface 只用于校验 Native Class 的声明契约，不能作为 Native Object 的参数、属性、变量或返回值 carrier。
@@ -870,13 +994,13 @@ Native Class 的字段可以保存 `php::Var`、`php::Array` 或 `php::Object`�
 - 作为 `call_user_func()` 等动态 callback 的 receiver。
 - 保存到 ZendVM 全局变量或对象属性中。
 
-Box 不能保存 Native Object。局部容器和 Native Class 的静态容器属性均可使用
+Box 不能保存 Native Object。局部容器、Native Class 的实例和静态容器属性均可使用
 `std::array`、`std::vector`、`std::map` 和 `std::orderedMap`。它们可以使用具体
-`NativeClass::class` 作为 value type，并保存该类或其 Native 子类。普通 PHP array
+Native Class 作为元素类型，并保存该类或其 Native 子类。普通 PHP array
 仍然不能保存 Native Object。
 
 含 Native 元素的局部容器由创建它的函数顶层局部变量持有。编译器为它生成 C++ 存储和
-容器 GC 根。直接调用函数或方法时，可以用 `std::array<T, N>`、`std::vector<T>`、`std::map<K, T>` 或 `std::orderedMap<K, T>` 声明参数。编译器要求容器种类、键类型、
+容器 GC 根。直接调用函数或方法时，可以用 `std::array<T, [N]>`、`std::vector<T>`、`std::map<K, T>` 或 `std::orderedMap<K, T>` 声明参数。编译器要求容器种类、键类型、
 元素类和数组各维大小完全匹配。参数不写 `&`。
 
 ```php
@@ -931,7 +1055,7 @@ function main(): void
 
 编译器拒绝 `$map->toAny()`、`std::any($map)` 和 Box 转换。`std::list<T>`、`std::dict<K, V>`
 底层使用 PHP 数组，即使值类型为 `any` 也不能存入 `$map`。容器不能存入
-global、函数内 static 变量、实例属性或 Zend 类属性，不能返回、捕获、取 PHP 引用或传入 ZendVM 动态调用。
+global、函数内 static 变量或 Zend 类属性，不能捕获、取 PHP 引用或传入 ZendVM 动态调用。
 
 任何跨越 ZendVM 边界的行为都应在编译期抛出 FatalError。编译器不得静默装箱或降级，因为这会使性能模型不可预测。
 
@@ -1233,14 +1357,9 @@ php_app__user____clone(*copy);
 
 ### 15.1 构造
 
-`new` 在 Native Heap 中创建结构，然后直接调用构造函数对应的 `php_*` 自由函数：
+编译器先判断对象的生命周期。可以安全放在栈上的对象通过 `NativeStackSlot::constructObject()` 构造，其他对象通过 `php::nativeConstructObject<T>()` 在 Native Heap 上分配。两条路径都调用生成的 C++ 构造函数，先初始化字段，再运行 PHP 的 `__construct()`。简单构造的优化条件见第 8.6 节。
 
-```cpp
-auto *object = native_heap.make<php_app__user>();
-php_app__user____construct(*object, args...);
-```
-
-构造函数抛出异常时，必须销毁已经初始化的字段，并从 Native Heap 活动对象集合中移除该对象。
+构造失败时，运行时会重新抛出原异常。没有对外暴露的对象立即释放。如果构造函数在抛错前把 `$this` 保存到外部，运行时会保留仍然可达的对象，并禁止调用它的 PHP 析构函数。
 
 与其他 TypePHP class 一致，`__construct()` 只能由 `new` 触发。显式调用
 `$object->__construct()` 在编译期报错，避免重复初始化已经存活的 Native Object。
@@ -1410,12 +1529,12 @@ $json = json_encode($nativeObject->toArray());
 | Native Object 作为 PHP array key | 不支持；编译期 FatalError |
 | Native Object 作为 `[]` receiver | 实现 `ArrayAccess` 时支持直接读写、追加、`isset`、`empty`、`??` 和 `unset`；直接生成 Native `offset*()` 调用 |
 | Native `ArrayAccess` 元素间接修改 | 不支持 `++/--`、复合赋值、`??=`、嵌套写入、属性写入和取引用；编译期 FatalError |
-| Box/Std Container 实例属性 | 不支持 |
+| Std Container 实例属性 | 由所属对象持有，支持 Zend Object 及强类型 Native Object 元素。禁止 Box 属性 |
 | Native Class 静态属性 | 仅在 AOT 代码中访问，按请求初始化和清理 |
 | Box 保存 Native Object | 不支持 |
 | 局部 Std Container 保存 Native Object | 仅支持函数顶层局部变量和具体 Native class value type；容器 Root Frame 参与 GC tracing |
 | Native Class 静态 Std Container | 每个请求独立初始化并跟踪 Native 元素，支持下标访问和直接传参 |
-| 传递含 Native 元素的 Std Container | 仅支持类型完全匹配的直接调用，生成 C++ 引用参数 |
+| 传递含 Native 元素的 Std Container | PHP 和本地 C++ stub 均按完全匹配的 C++ 引用接收，返回时复制容器并保留元素身份，见第 9.2 节 |
 | Native Class 属性循环引用 | 支持，指针字段加 Native tracing GC |
 | TypePHP global/static local | 支持；ZTS 使用 thread-local request roots，RSHUTDOWN 清理 |
 | `$GLOBALS` 访问 Native global | 字面量或编译期可求值的字符串常量映射到同一 C++ slot；动态键不支持 Native Object |
@@ -1517,14 +1636,14 @@ Native Class 的主要路径必须满足：
    ABI 预发现。
 
 `json_encode()` 已确定不支持直接接收 Native Object；使用显式 `toArray()` 边界。
-栈分配和逃逸分析仍属于独立的后续性能优化，不是当前对象模型正确性的组成部分。
+局部对象的逃逸分析和栈分配规则见第 8.6 节。
 每一项已实现能力均同时具有 PHPT、PHPUnit 或 PHPX C++ 测试，详细对应关系见验收矩阵。
 
 ## 21. 已确定但仍需性能验证的参数
 
 - Native Object 永远不能转换或赋值为 Interface 类型；`implements` 只提供编译期契约
   校验，首版不提供调用点特化、fat pointer 或 interface table。
-- Native Heap 使用 16 MiB 首次阈值、1 MiB 最低阈值和 50% live-heap headroom。
+- Native Heap 在 1 MiB 时首次检查存活率，之后按第 8.9 节的策略调整阈值。
 
 这些约定已经固定。后续 benchmark 可以调整 GC 的内部数值，但不得改变 Native Object
 不做 Interface 类型擦除、没有 Zend 表示、热路径使用裸指针 Native Call 的基本设计。

@@ -4,6 +4,7 @@ namespace TypePhp\Parser;
 
 use PhpParser\Node;
 use PhpParser\Node\Expr;
+use TypePhp\Analysis\ReturnFlow;
 use TypePhp\Entity\FunctionDef;
 use TypePhp\Syntax\GenericLowering;
 use TypePhp\Transform\CompileTimeAttribute;
@@ -11,11 +12,33 @@ use TypePhp\Type;
 
 trait GenericTrait
 {
-    protected function genStdBoxLocal(string $var, array $info): string
+    private function assertGenericOrigin(Node\Attribute $attribute): void
+    {
+        if (!$this->stubFile && !$attribute->getAttribute(GenericLowering::GENERATED)) {
+            $this->fatalError($attribute, 'Use generic syntax instead of an internal TypePHP attribute');
+        }
+    }
+
+    private function genStdBoxAllocation(array $info): string
     {
         $box = 'php::StdContainerBox<' . $info['decl'] . '>';
         $args = $info['typeId'] . (isset($info['size']) ? ', ' . $info['size'] : '');
-        $code = "php::Var $var = php::Var(new $box($args));" . PHP_EOL
+        return "new $box($args)";
+    }
+
+    protected function genStdBoxDefault(array $info): string
+    {
+        $info = $this->addStdTypeId($info);
+        if ($info['kind'] === 'array' && $this->getStdContainerDefaultValueExpr($info['type']) !== null) {
+            return $this->genStdArrayValueInitializer('container', $info + ['inline' => true], []);
+        }
+        return $this->genStdBoxAllocation($info);
+    }
+
+    protected function genStdBoxLocal(string $var, array $info): string
+    {
+        $box = 'php::StdContainerBox<' . $info['decl'] . '>';
+        $code = "php::Var $var = php::Var(" . $this->genStdBoxAllocation($info) . ');' . PHP_EOL
             . $this->getIndent() . "auto &{$var}_ref = $var.toBox<$box>()->container;";
         if (($info['kind'] === 'array' || isset($info['size']))
             && ($default = $this->getStdContainerDefaultValueExpr($info['type'])) !== null) {
@@ -64,6 +87,11 @@ trait GenericTrait
         } else {
             $this->registerStdStorage($var, $info);
             if ($initializer === null) {
+                $hint = $call->getAttribute('aotMapCapacityHint');
+                if ($kind === 'map' && is_array($hint) && ($count = $this->loopCapacity($hint)) !== null) {
+                    $method = $hint['estimate'] ? 'reserveEstimate' : 'reserveHint';
+                    return $this->stdContainerRef($var) . ".{$method}({$count})";
+                }
                 return '// ' . $info['decl'];
             }
         }
@@ -79,6 +107,14 @@ trait GenericTrait
         if ($this->isNativeObjectClass($info['class'] ?? '')) {
             $this->fatalError($call, 'Native containers cannot be constructed from an existing value');
         }
+        if ($var !== null && $call->getAttribute('aotLocalMap') && $this->isVarExpr($source)
+            && !isset($info['keyStorage']) && !isset($info['valueStorage'])
+            && in_array($info['type'], [Type::INT, Type::FLOAT, Type::BOOL, Type::STR], true)
+            && $this->hasLocalVar($input = $this->parseVariable($source))
+            && $this->getRawVarType($input) === Type::ARRAY) {
+            $this->registerStdStorage($var, $info + ['localMap' => true]);
+            return "[[maybe_unused]] auto {$var}_ref = php::makeLocalStdMap<{$info['keyType']}, {$info['type']}>($input)";
+        }
         $result = $this->stdContainerConstructionExpr($this->addStdTypeId($info), $source);
         return $var === null ? $result : $this->bindBoxedContainer($var, $info, $result);
     }
@@ -89,6 +125,127 @@ trait GenericTrait
         return $contract !== null ? $this->parseStdContract($contract) : $this->calledContainerReturn($call);
     }
 
+    /** Value-producing alternatives only. A throwing arm never supplies a value. */
+    private function selectionValues(Expr $expr): ?array
+    {
+        $branches = match (true) {
+            $expr instanceof Expr\Ternary => [$expr->if ?? $expr->cond, $expr->else],
+            $expr instanceof Expr\Match_ => array_column($expr->arms, 'body'),
+            $expr instanceof Expr\BinaryOp\Coalesce => $this->isNull($expr->left)
+                ? [$expr->right] : [$expr->left, $expr->right],
+            default => null,
+        };
+        if ($branches === null) {
+            return null;
+        }
+        $values = [];
+        foreach ($branches as $branch) {
+            if (!$branch instanceof Expr\Throw_ && !$branch instanceof Expr\Exit_) {
+                array_push($values, ...($this->selectionValues($branch) ?? [$branch]));
+            }
+        }
+        return $values;
+    }
+
+    /** Only whole, owning containers can cross the boxed ABI. */
+    private function boxedContract(Expr $expr): ?array
+    {
+        if ($expr instanceof Expr\CallLike) {
+            $info = $this->containerCallContract($expr);
+            return isset($info['decl']) ? $info : null;
+        }
+        if ($this->isVarExpr($expr)) {
+            return $this->getStdContainerExprInfo($expr);
+        }
+        if ($expr instanceof Expr\PropertyFetch || $expr instanceof Expr\StaticPropertyFetch) {
+            return $this->findReadablePropertyDefinition($expr, true)?->stdContainer;
+        }
+        return null;
+    }
+
+    private function containerTypeName(array $info): string
+    {
+        $element = $info['valueStorage'] ?? $info['class'] ?? match ($info['type']) {
+            Type::STR => 'string',
+            Type::VAR => 'any',
+            default => strtolower(substr($info['type'], strlen('php::'))),
+        };
+        $kind = $info['kind'] === 'ordered_map' ? 'orderedMap' : $info['kind'];
+        $args = isset($info['keyType'])
+            ? ($info['keyStorage'] ?? $this->strictScalarTypeName($info['keyType'])) . ', ' . $element
+            : $element;
+        if (isset($info['dimensions'])) {
+            $sizes = implode(', ', $info['dimensions']);
+            $args .= count($info['dimensions']) === 1 ? ", $sizes" : ", [$sizes]";
+        }
+        return "std::$kind<$args>";
+    }
+
+    private function selectedBoxContract(Expr $expr, ?array $expected = null): ?array
+    {
+        $values = $this->selectionValues($expr) ?? [$expr];
+        $common = null;
+        $unknown = false;
+        foreach ($values as $value) {
+            $info = $this->boxedContract($value);
+            if ($info === null) {
+                $unknown = true;
+                if ($expected !== null && ($this->isNull($value)
+                    || !in_array(Type::getReferencedType($this->detectTypeOfExpr($value)), [Type::VAR, Type::BOX, Type::REF], true))) {
+                    $this->fatalError($value, 'Expected a matching std container of type ' . $this->containerTypeName($expected));
+                }
+                continue;
+            }
+            if ($expected !== null && !$this->isSameStdContainerInfo($expected, $info)) {
+                $this->fatalError($value, 'Expected a matching std container of type ' . $this->containerTypeName($expected)
+                    . ', got ' . $this->containerTypeName($info));
+            }
+            if ($common !== null && !$this->isSameStdContainerInfo($common, $info)) {
+                $this->fatalError($value, 'Conditional expression requires matching std container types');
+            }
+            $common = $info;
+        }
+        if ((!$unknown || $expected !== null) && $common !== null && $values !== [$expr]) {
+            // Selection must retain the owning Box, never a C++ reference or an array conversion.
+            foreach ($values as $value) {
+                $this->retainStdBoxValue($value);
+            }
+        }
+        return $unknown ? null : $common;
+    }
+
+    protected function retainStdBoxValue(Expr $value): void
+    {
+        if ($this->isVarExpr($value) && $this->isStdContainer($this->parseVariable($value))) {
+            $value->setAttribute('owningStdBox', true);
+        }
+    }
+
+    private function checkGenericPropertyAssignment(Expr $left, Expr $right): void
+    {
+        $property = $this->findReadablePropertyDefinition($left, true);
+        if ($property?->stdContainer !== null && !$this->isStdContainerType($property->type)) {
+            $this->selectedBoxContract($right, $property->stdContainer);
+            // A direct local must retain the same Box as a selected branch.
+            $this->retainStdBoxValue($right);
+        }
+        if ($property?->typedArray === null) {
+            return;
+        }
+        $expected = $property->typedArray;
+        foreach ($this->selectionValues($right) ?? [$right] as $value) {
+            if ($value instanceof Expr\Array_) {
+                $this->checkStdFlatInitializer($value, 'std::' . $expected['kind'],
+                    $expected['kind'] === 'list' ? 'integer' : 'map', $expected);
+                continue;
+            }
+            $actual = $this->getTypedArrayDefinition($value) ?? $this->getTypedArrayPropertyDefinition($value);
+            if ($actual !== null && $actual !== $expected) {
+                $this->fatalError($value, 'Typed array property requires an identical list/dict contract');
+            }
+        }
+    }
+
     private function stdContainerConstructionExpr(array $info, Expr $source): string
     {
         $decl = $info['decl'];
@@ -96,8 +253,8 @@ trait GenericTrait
         $operand = $this->stdContainerOperand($source);
         $known = match (true) {
             $operand !== null => $this->getStdContainerVarInfo($operand),
-            $source instanceof Expr\CallLike => $this->containerCallContract($source),
-            default => $this->getStdContainerExprInfo($source),
+            $source instanceof Expr\ArrayDimFetch => $this->getStdContainerExprInfo($source),
+            default => $this->selectedBoxContract($source),
         };
         if (isset($known['decl'])) {
             if (!$this->isSameStdContainerInfo($info, $known)) {
@@ -105,7 +262,7 @@ trait GenericTrait
             }
             // A call returns an owning Box. Locals and fixed array rows already
             // have a C++ reference and can use the copy constructor directly.
-            if ($source instanceof Expr\CallLike) {
+            if ($operand === null && !$source instanceof Expr\ArrayDimFetch) {
                 return "php::copyStdBox<{$decl}>({$id}, " . $this->parseExprAsValue($source) . ')';
             }
             $ref = $operand !== null ? $this->stdContainerRef($operand) : $this->parseStdContainerCopyExpr($source);
@@ -149,6 +306,27 @@ trait GenericTrait
         }
     }
 
+    /** Check an untrusted zval at the point where it enters typed storage. */
+    protected function checkedGenericValue(string $type, string $class, string $code): string
+    {
+        $helper = match ($type) {
+            Type::INT => 'php::toIntExact',
+            Type::FLOAT => 'php::toFloatExact',
+            Type::BOOL => 'php::toBoolExact',
+            Type::STR => 'php::toStringExact',
+            Type::ARRAY => 'php::toArrayExact',
+            Type::OBJECT => 'php::toObjectExact',
+            Type::STREAM => 'php::toStreamExact',
+            Type::BIGINT, Type::BIGFLOAT, Type::DECIMAL, Type::BOX => 'php::toBoxExact<' . $type . '>',
+            default => null,
+        };
+        if ($helper === null) {
+            return $code;
+        }
+        $expectedClass = $class !== '' ? ', ' . $this->getClassEntryPtr($class) : '';
+        return $helper . '(' . $code . $expectedClass . ')';
+    }
+
     protected function checkDeclaredStdValue(array $info, Expr $expr, string $owner): void
     {
         if ($info['type'] === Type::VAR) {
@@ -161,6 +339,9 @@ trait GenericTrait
         $actual = $this->inferStdInitializerValueType($expr, $owner);
         $class = $info['class'] ?? '';
         $source = $actual['class'] ?? '';
+        if ($actual['type'] === Type::INT && $info['type'] === Type::FLOAT) {
+            return;
+        }
         if ($actual['type'] !== $info['type']
             || $this->isNativeObjectClass($class) !== $this->isNativeObjectClass($source)
             || ($class !== '' && ($source === '' || !$this->isObjectClassStaticallyAssignableTo($source, $class)))) {
@@ -180,53 +361,95 @@ trait GenericTrait
         $info = $this->parseStdContract($attribute);
         $storage = isset($info['decl']) ? Type::VAR : Type::ARRAY;
         if ($this->isNativeObjectClass($info['class'] ?? '')) {
-            $this->fatalError($node, 'Containers holding Native objects cannot escape their GC root through a return');
+            if (!$function->nativeOnly && !($node instanceof Node\Stmt\ClassMethod && $this->classDef?->nativeObject)) {
+                $this->fatalError($node, 'Returning a container of Native objects requires a Native function or method with a caller-owned GC root');
+            }
+            $info['nativeResult'] = true;
         }
         if ($function->returnType !== $storage) {
             $this->fatalError($node, 'Incompatible storage for a container return');
         }
         $function->containerReturn = $info;
-        if (!$function->stub && $node->getStmts() !== null && !$this->endsWithContainerReturn($node->getStmts())) {
+        if (!$function->stub && $node->getStmts() !== null && ReturnFlow::canFallThrough($node->getStmts())) {
             $this->fatalError($node, 'All normal paths must return a matching container');
         }
     }
 
-    /** Conservative proof. Loops and incomplete branches require an explicit final return. */
-    private function endsWithContainerReturn(array $statements): bool
+    protected function nativeContainerResultType(FunctionDef $function): ?string
     {
-        do {
-            $last = array_pop($statements);
-        } while ($last instanceof Node\Stmt\Nop);
-        if ($last === null) {
-            return false;
+        return isset($function->containerReturn['nativeResult']) ? $function->containerReturn['decl'] : null;
+    }
+
+    // Only a statically checked binding, return or argument may supply this
+    // hidden destination. A call in a Zend value context has no such slot.
+    protected function nativeResultArguments(Expr\CallLike $call, FunctionDef $function, string $args): string
+    {
+        if ($this->nativeContainerResultType($function) === null) {
+            return $args;
         }
-        if ($last instanceof Node\Stmt\If_ && $last->else !== null) {
-            foreach ([$last, ...$last->elseifs, $last->else] as $branch) {
-                if (!$this->endsWithContainerReturn($branch->stmts)) {
-                    return false;
-                }
-            }
-            return true;
+        $slot = $call->getAttribute('nativeContainerDestination');
+        if ($slot === null) {
+            $this->fatalError($call, 'A Native container result requires a matching typed destination');
         }
-        if ($last instanceof Node\Stmt\TryCatch) {
-            if ($last->finally && $this->endsWithContainerReturn($last->finally->stmts)) {
-                return true;
-            }
-            foreach ([$last, ...$last->catches] as $branch) {
-                if (!$this->endsWithContainerReturn($branch->stmts)) {
-                    return false;
-                }
-            }
-            return true;
+        return $slot . ($args === '' ? '' : ', ' . $args);
+    }
+
+    protected function writeNativeContainerResult(Expr $value, array $expected, ?string $slot = null): string
+    {
+        $returning = $slot === null;
+        $slot ??= 'typephp_result';
+        $actual = $value instanceof Expr\CallLike
+            ? $this->containerCallContract($value)
+            : $this->getStdContainerExprInfo($value);
+        if (!isset($actual['decl']) || !$this->isSameStdContainerInfo($expected, $actual)) {
+            $this->fatalError($value, 'Return requires a matching ' . $this->containerTypeName($expected));
         }
-        return $last instanceof Node\Stmt\Return_ || ($last instanceof Node\Stmt\Expression
-            && ($last->expr instanceof Expr\Throw_ || $last->expr instanceof Expr\Exit_));
+        if ($value instanceof Expr\StaticCall && $value->hasAttribute(GenericLowering::FACTORY)) {
+            $name = $this->genTmpVarName();
+            $init = $this->parseGenericFactory($value, $name);
+            if ($this->getStdValueInitializer($value) !== null) {
+                $this->addBeforeStmtLine($init . ';');
+            }
+            $source = $this->stdContainerRef($name);
+            return $slot . ' = ' . ($actual['kind'] === 'array' ? $source : "std::move($source)");
+        }
+        if ($value instanceof Expr\CallLike) {
+            // A nested return may throw into a local catch. A C++ stub can
+            // already have written some entries when it throws. Publish the
+            // result only after success, so another return starts clean.
+            if ($returning && $this->context->scopeLevel > 1) {
+                return $this->withTemporaryContainer(
+                    [$value, $expected, []],
+                    static fn(string $ref): string => "(void) ($slot = std::move($ref))",
+                );
+            }
+            $call = clone $value;
+            $call->setAttribute('nativeContainerDestination', $slot);
+            return $this->parseExpr($call);
+        }
+        $source = $this->parseStdContainerCopyExpr($value);
+        // A finally block may still read the original local. Only the
+        // compiler's private snapshot is consumable during cleanup.
+        $canConsume = isset($actual['pendingReturn']) || ($returning && $this->context->scopeLevel === 1);
+        if ($canConsume && $actual['kind'] !== 'array'
+            && $this->isVarExpr($value) && !isset($actual['parameter']) && !isset($actual['accessor'])
+            && $this->hasLocalVar($name = $this->parseVariable($value))
+            && !$this->isStdContainerIterating($name)) {
+            return "$slot = std::move($source)";
+        }
+        // Borrowed containers and fixed arrays copy entries, never objects.
+        return $slot . ' = ' . $source;
     }
 
     protected function calledContainerReturn(Expr\CallLike $expr): ?array
     {
         if ($expr->isPartialFunctionApplication() || $expr->hasAttribute(GenericLowering::FACTORY)) {
             return null;
+        }
+        if ($expr instanceof Expr\MethodCall && $expr->name instanceof Node\Identifier
+            && in_array(strtolower($expr->name->name), ['copy', 'getordefault', 'first', 'last', 'keys', 'values', 'slice', 'filter', 'map'], true)
+            && ($receiver = $this->stdMethodReceiver($expr)) !== null) {
+            return $this->stdMethodContainerResult($expr, $receiver);
         }
         return $this->resolveCalledFunctionDef($expr)?->containerReturn;
     }
@@ -237,19 +460,19 @@ trait GenericTrait
         if ($value === null) {
             $this->fatalError($statement, 'A container return requires a value');
         }
+        if (isset($expected['nativeResult'])) {
+            $copy = $this->writeNativeContainerResult($value, $expected);
+            $this->addAfterStmtLine('return;');
+            return $copy . ';';
+        }
         if (!isset($expected['decl'])) {
             if ($this->getTypedArrayDefinition($value) !== $expected) {
                 $this->fatalError($value, 'Return requires an identical list/dict contract');
             }
         } else {
-            $actual = null;
-            if ($value instanceof Expr\Variable) {
-                $actual = $this->getStdContainerExprInfo($value);
-            } elseif ($value instanceof Expr\CallLike) {
-                $actual = $this->containerCallContract($value);
-            }
+            $actual = $this->selectedBoxContract($value);
             if (!isset($actual['decl']) || !$this->isSameStdContainerInfo($expected, $actual)) {
-                $this->fatalError($value, 'Return requires a matching ' . $expected['decl']);
+                $this->fatalError($value, 'Return requires a matching ' . $this->containerTypeName($expected));
             }
             if ($value instanceof Expr\Variable) {
                 // Return the owning Var, never its borrowed C++ container reference.
@@ -259,12 +482,16 @@ trait GenericTrait
         return 'return ' . $this->parseExprAsValue($value) . ';';
     }
 
-    protected function bindReturnedContainer(string $var, Expr\CallLike $call, array $info, bool $statement): string
+    protected function bindReturnedContainer(string $var, Expr $call, array $info, bool $statement): string
     {
         if (!$statement || $this->hasVar($var) || $this->context->scopeLevel > 1
             || $this->hasStaticVar($var) || $this->hasScopeGlobalVar($var)
             || isset($this->context->varTypeDegradations[$var])) {
             $this->fatalError($call, 'A returned Std container requires a new top-level local');
+        }
+        if (isset($info['nativeResult'])) {
+            $this->registerStdStorage($var, $info);
+            return $this->writeNativeContainerResult($call, $info, $this->stdContainerRef($var));
         }
         return $this->bindBoxedContainer($var, $info, $this->parseExprAsValue($call));
     }

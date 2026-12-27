@@ -8,6 +8,8 @@
 
 namespace TypePhp\NativeClass;
 
+use TypePhp\Analysis\NativeObjectStackPromotionAnalyzer;
+use TypePhp\Analysis\NativeScalarConstructor;
 use TypePhp\Entity\ArgInfo;
 use TypePhp\Entity\ClassDef;
 use TypePhp\Entity\FunctionDef;
@@ -22,6 +24,9 @@ use PhpParser\Node;
 
 trait NativeClassSupportTrait
 {
+    use NativeStubGenerator;
+
+    private const int NATIVE_LOOP_STACK_BUDGET = 1024;
     private const string NATIVE_VIRTUAL_CLONE_METHOD = '__typephp_native_clone';
 
     /** @var array<string, bool> */
@@ -30,7 +35,181 @@ trait NativeClassSupportTrait
     /** @var array<string, true> */
     private array $nativeStackMethodSafetyVisiting = [];
 
-    protected function getNativeStackSlotForAllocation(Node\Expr\New_ $allocation): ?string
+    /**
+     * @param list<Node\Stmt> $statements
+     * @param array<string, string> $loopCounters Range-proven integer locals by storage name.
+     */
+    protected function prepareNativeObjectLocals(array $statements, array $loopCounters): void
+    {
+        $nativeLocals = new NativeObjectStackPromotionAnalyzer(
+            function (Node\Expr\New_ $allocation): ?string {
+                $class = $this->resolveNewExprClass($allocation);
+                return $class !== null && $this->isNativeObjectClass($class) ? $class : null;
+            },
+            fn (string $class): bool => $this->nativeObjectClassCanUseStackStorage($class),
+            fn (string $class, string $method): bool => $this->nativeObjectMethodPreservesReceiver(
+                $class,
+                $method,
+            ),
+            $this->nativeArgumentIsBorrowed(...),
+            $this->nativePropertyIsScalar(...),
+            $this->functionDef->returnsByRef,
+            fn (string $class): bool => $this->hasNativeScalarConstructor($this->getClass($class))
+                && !$this->nativeObjectUsesVirtualClone($class)
+                && !$this->findNativeObjectMethod($class, '__clone'),
+            fn (string $class, ?Node $parent, array $ancestors): bool =>
+                $this->nativeRepeatedUseIsSafe($class, $parent, $ancestors, $loopCounters),
+        );
+        $promotions = $nativeLocals->analyze($statements);
+        foreach ($nativeLocals->nonNullReceivers() as $varName => $_) {
+            $escapedName = $this->escapeVarName($varName);
+            if (!$this->hasVar($escapedName)) {
+                $this->markNativeObjectNonNull($escapedName);
+            }
+        }
+        $remainingLoopStackBytes = self::NATIVE_LOOP_STACK_BUDGET;
+        foreach ($promotions as $varName => $promotion) {
+            $escapedName = $this->escapeVarName($varName);
+            // Both the exact source and its copy must pass escape analysis.
+            // No clone hook, dynamic subclass or alternative source definition.
+            $allocation = $promotion['allocation'];
+            if ($allocation instanceof Node\Expr\Clone_) {
+                $source = $this->escapeVarName($allocation->expr->name);
+                if (!isset($this->context->nativeStackPromotions[$source])) {
+                    continue;
+                }
+            }
+            $aliases = array_map($this->escapeVarName(...), $nativeLocals->aliasesOf($varName));
+            if ($this->hasVar($escapedName) || array_filter($aliases, $this->hasVar(...))
+                || ($promotion['repeated'] && !$this->reserveNativeLoopSlot($promotion['class'], $remainingLoopStackBytes, checkedUses: true))
+            ) {
+                continue;
+            }
+            foreach ($aliases as $alias) {
+                $this->context->nativeStackAliases[$alias] = true;
+                $this->markNativeObjectNonNull($alias);
+            }
+            $this->context->nativeStackPromotions[$escapedName] = [
+                'class' => $promotion['class'],
+                'slot' => $escapedName . '__native_stack_slot',
+                'allocationId' => spl_object_id($promotion['allocation']),
+                'repeated' => $promotion['repeated'],
+            ];
+        }
+        foreach ($nativeLocals->temporaryReceivers() as $site => $class) {
+            if ($this->reserveNativeLoopSlot($class, $remainingLoopStackBytes)) {
+                $this->context->nativeTemporaryReceivers[$site] = $class;
+            }
+        }
+    }
+
+    /**
+     * Destroying a loop slot early must never release an object or resource.
+     * For array layouts require an empty initial state and prove every use is
+     * an element read by value or a standalone store of a scalar.
+     *
+     * @param list<Node> $ancestors
+     */
+    private function nativeRepeatedUseIsSafe(string $class, ?Node $parent, array $ancestors, array $loopCounters): bool
+    {
+        foreach ($this->getClass($class)->properties as $property) {
+            if ($property->isStatic() || $property->type !== Type::ARRAY) {
+                continue;
+            }
+            $dim = $ancestors[count($ancestors) - 2] ?? null;
+            $use = $ancestors[count($ancestors) - 3] ?? null;
+            if (!$parent instanceof Node\Expr\PropertyFetch || !$parent->name instanceof Node\Identifier
+                || !$dim instanceof Node\Expr\ArrayDimFetch || $dim->var !== $parent) {
+                return false;
+            }
+            if ($use instanceof Node\Expr\Assign && $use->var === $dim) {
+                $statement = $ancestors[count($ancestors) - 4] ?? null;
+                $value = $use->expr;
+                return $statement instanceof Node\Stmt\Expression
+                    && ($value instanceof Node\Scalar\String_ || $value instanceof Node\Scalar\Float_
+                        || $value instanceof Node\Scalar\Int_ || $this->isScalarBool($value)
+                        || ($value instanceof Node\Expr\Variable && is_string($value->name)
+                            && isset($loopCounters[$this->escapeVarName($value->name)])));
+            }
+            return $use instanceof Node\Expr\BinaryOp
+                || (($use instanceof Node\Expr\AssignOp || $use instanceof Node\Expr\Assign) && $use->expr === $dim);
+        }
+        return true;
+    }
+
+    private function isEmptyNativeArrayField(PropertyDef $field): bool
+    {
+        return $field->type === Type::ARRAY && !$field->nullable && !$field->typedArray
+            && $field->stdContainer === null && $field->defaultExpr instanceof Node\Expr\Array_
+            && !$field->defaultExpr->items;
+    }
+
+    private function nativePropertyIsScalar(string $class, string $name): bool
+    {
+        $property = $this->getClass($class)->properties[$name] ?? null;
+        return $property && !$property->isStatic() && !$property->nullable
+            && $property->getter === null && $property->setter === null
+            && in_array($property->type, [Type::INT, Type::FLOAT, Type::BOOL, Type::STR], true);
+    }
+
+    private function nativeArgumentIsBorrowed(string $class, ?Node $call, Node\Arg $argument, bool $object): bool
+    {
+        if (!$call instanceof Node\Expr\FuncCall || !$call->name instanceof Node\Name || $call->isFirstClassCallable()) {
+            return false;
+        }
+        if (!$object && !$argument->byRef && $this->isContextBuiltinCall($call, 'strlen', 1, 1)) {
+            return true;
+        }
+        $target = $this->resolveStaticFunctionCallTarget($call->name);
+        $native = $this->findNativeFunction($target['nativeLookup']);
+        if (!$native || $this->shouldUseDynamicCallForNativeArgs($native, $call->args)) {
+            return false;
+        }
+        $function = $this->getFunction($native);
+        if ($function->stub || $function->generator || $function->returnsByRef || $function->hasVariadicArg()) {
+            return false;
+        }
+        foreach ($call->args as $index => $arg) {
+            if (!$arg instanceof Node\Arg || $arg->name || $arg->byRef || $arg->unpack) {
+                return false;
+            }
+            if ($arg !== $argument) {
+                continue;
+            }
+            $param = $function->argInfoList[$index] ?? null;
+            if (!$param || $param->byRef) {
+                return false;
+            }
+            if (!$object) {
+                return in_array($param->type, [Type::INT, Type::FLOAT, Type::BOOL], true);
+            }
+            // A body-only change in a different file must never invalidate a
+            // caller that was cached independently of the callee signature.
+            // A later argument can force the call emitter to save this pointer
+            // in a GC root temporary. A stack address must never enter it.
+            if ($function->sourceFile !== $this->file || $index !== array_key_last($call->args)
+                || !$param->borrowedNativeFields
+                || strcasecmp(ltrim($param->declaredClass, '\\'), ltrim($class, '\\')) !== 0
+            ) {
+                return false;
+            }
+            foreach ($param->borrowedNativeFields as $field) {
+                if (!$this->nativePropertyIsScalar($class, $field)) {
+                    return false;
+                }
+            }
+            return true;
+        }
+        return false;
+    }
+
+    protected function nativeStackSlotDeclaration(array $promotion): string
+    {
+        return 'php::NativeStackSlot<' . $this->getNativeObjectCppName($promotion['class']) . '> '
+            . $promotion['slot'] . '(' . $this->getNativeObjectDescriptorName($promotion['class']) . ');';
+    }
+
+    protected function getNativeStackSlotForAllocation(Node\Expr\New_|Node\Expr\Clone_ $allocation): ?string
     {
         $allocationId = spl_object_id($allocation);
         foreach ($this->context->nativeStackPromotions as $promotion) {
@@ -41,13 +220,50 @@ trait NativeClassSupportTrait
         return null;
     }
 
+    /**
+     * Bound additional stack space across all repeated allocations, even
+     * when nested. Charge for slot metadata, alignment and a possible vptr
+     * plus a word per scalar or 32 bytes per PHPX value. Owning fields retain GC
+     * lifetime until earlier destruction can be proven unobservable.
+     */
+    protected function reserveNativeLoopSlot(string $class, int &$remaining, bool $checkedUses = false): bool
+    {
+        $bytes = 64;
+        foreach ($this->getClass($class)->properties as $property) {
+            if ($property->isStatic()) {
+                continue;
+            }
+            if ($property->stdContainer !== null || $property->callbackSignature !== null) {
+                return false;
+            }
+            if ($checkedUses && $this->isEmptyNativeArrayField($property)
+                && !$this->findNativeObjectMethod($class, '__construct')) {
+                $bytes += 32;
+            } elseif ($property->type === Type::STR && !$property->nullable) {
+                $bytes += 32;
+            } elseif (in_array($property->type, [Type::INT, Type::FLOAT, Type::BOOL], true)) {
+                $bytes += 8;
+            } else {
+                return false;
+            }
+        }
+        if ($bytes > $remaining) {
+            return false;
+        }
+        $remaining -= $bytes;
+        return true;
+    }
+
     protected function nativeObjectClassCanUseStackStorage(string $class): bool
     {
-        if (!$this->isNativeObjectClass($class)) {
+        if (!$this->isNativePointerClass($class)) {
             return false;
         }
 
         $exactClass = $this->getClass($class);
+        if ($exactClass->nativeStub !== null) {
+            return false;
+        }
         if ($exactClass->extends !== '' && $this->isNativeObjectClass($exactClass->extends)) {
             // `$this->privateMethod()` is lexically bound to the declaring
             // class rather than selected only from the exact runtime class.
@@ -65,6 +281,10 @@ trait NativeClassSupportTrait
                 return false;
             }
             foreach ($classDef->properties as $property) {
+                if (!$property->isStatic() && ($property->stdContainer['kind'] ?? '') === 'array') {
+                    // An inline fixed array can be arbitrarily large.
+                    return false;
+                }
                 if ($property->getter !== null || $property->setter !== null) {
                     // A property access invokes its hook implicitly. Private
                     // and overridden hooks have lexical dispatch subtleties;
@@ -86,6 +306,7 @@ trait NativeClassSupportTrait
         $resolved = $this->findNativeObjectMethod($dispatchClass, $method);
         if ($resolved === null
             || $resolved->functionDef === null
+            || $resolved->functionDef->stub
             || $resolved->functionDef->returnsByRef
             || $resolved->node?->stmts === null
         ) {
@@ -149,6 +370,7 @@ trait NativeClassSupportTrait
                 if (($parent instanceof Node\Expr\MethodCall
                         || $parent instanceof Node\Expr\NullsafeMethodCall)
                     && $parentField === 'var'
+                    && !$parent->isFirstClassCallable()
                     && $parent->name instanceof Node\Identifier
                     && $this->nativeObjectMethodPreservesReceiver(
                         $dispatchClass,
@@ -207,17 +429,27 @@ trait NativeClassSupportTrait
         'backedenum' => true,
     ];
 
-    protected function assertNativeMagicMethodSupported(NodeAbstract $node, string $method): void
+    protected function assertNativeMethodSupported(Node\Stmt\ClassMethod $node, string $method): void
     {
-        if (!$this->classDef?->nativeObject
-            || !isset(self::UNSUPPORTED_NATIVE_MAGIC_METHODS[strtolower($method)])
-        ) {
+        if (!$this->classDef?->nativeObject) {
             return;
         }
-        $this->fatalError(
-            $node,
-            "Native classes do not support dynamic magic method `{$method}()`",
-        );
+        $name = strtolower($method);
+        if (isset(self::UNSUPPORTED_NATIVE_MAGIC_METHODS[$name])) {
+            $this->fatalError($node, "Native classes do not support dynamic magic method `{$method}()`");
+        }
+        if ($node->isStatic()) {
+            if (in_array($name, ['__construct', '__destruct', '__clone', '__tostring', '__invoke'], true)) {
+                $this->fatalError($node, "Native method `{$method}()` cannot be static");
+            }
+            $receiver = (new \PhpParser\NodeFinder())->findFirst(
+                $node->stmts ?? [],
+                static fn (Node $expr): bool => $expr instanceof Node\Expr\Variable && $expr->name === 'this',
+            );
+            if ($receiver !== null) {
+                $this->fatalError($receiver, 'Cannot use $this in a static Native method');
+            }
+        }
     }
 
     /**
@@ -421,6 +653,7 @@ trait NativeClassSupportTrait
         return $node;
     }
 
+    /** Native class-like types share boundary checks. Only Native Object pointers require GC. */
     protected function isNativeObjectClass(string $class): bool
     {
         $class = ltrim($class, '\\');
@@ -430,7 +663,7 @@ trait NativeClassSupportTrait
         if (isset($this->nativeClassDeclarations[strtolower($class)])) {
             return true;
         }
-        return $this->hasClass($class) && $this->getClass($class)->nativeObject;
+        return $this->hasClass($class) && $this->getClass($class)->isNative();
     }
 
     /**
@@ -875,6 +1108,9 @@ trait NativeClassSupportTrait
             $lineage = [];
             $current = $class;
             while (true) {
+                if (in_array($current, $lineage, true)) {
+                    $this->error('Circular Native class inheritance involving ' . $current->getNamespacedName(false));
+                }
                 $lineage[] = $current;
                 if ($current->extends === '' || !$this->hasClass($current->extends)) {
                     break;
@@ -930,7 +1166,7 @@ trait NativeClassSupportTrait
     }
 
     /** @return list<string> */
-    private function getNativeMethodArgumentNames(FunctionDef $function): array
+    protected function getNativeMethodArgumentNames(FunctionDef $function): array
     {
         return array_map(
             static fn (ArgInfo $argument): string => $argument->name,
@@ -938,8 +1174,11 @@ trait NativeClassSupportTrait
         );
     }
 
-    protected function getNativeObjectPointerType(string|ClassDef $class): string
+    protected function getNativeStorageType(string|ClassDef $class): string
     {
+        if ($class instanceof ClassDef ? $class->nativeEnum : $this->isNativeEnum($class)) {
+            return $this->nativeEnumType($class);
+        }
         return $this->getNativeObjectCppName($class) . ' *';
     }
 
@@ -951,6 +1190,9 @@ trait NativeClassSupportTrait
     protected function nativeObjectUsesVirtualClone(string|ClassDef $class): bool
     {
         $classDef = $class instanceof ClassDef ? $class : $this->getClass(ltrim($class, '\\'));
+        if ($classDef->nativeStub?->isCxxNative()) {
+            return false;
+        }
         if ($classDef->extends !== '' && $this->isNativeObjectClass($classDef->extends)) {
             return true;
         }
@@ -989,7 +1231,7 @@ trait NativeClassSupportTrait
         if ($argument->type !== Type::OBJECT || !$this->isNativeObjectClass($class)) {
             return null;
         }
-        return $this->getNativeObjectPointerType($class);
+        return $this->getNativeStorageType($class);
     }
 
     /**
@@ -1338,7 +1580,7 @@ trait NativeClassSupportTrait
         if ($function->returnType !== Type::OBJECT || !$this->isNativeObjectClass($function->returnClass)) {
             return null;
         }
-        return $this->getNativeObjectPointerType($function->returnClass);
+        return $this->getNativeStorageType($function->returnClass);
     }
 
     protected function getNativeObjectMethodThisType(FunctionDef $function): ?string
@@ -1346,18 +1588,24 @@ trait NativeClassSupportTrait
         if (!$function->method || !$this->isNativeObjectClass($function->declaringClass)) {
             return null;
         }
+        if ($this->isNativeEnum($function->declaringClass)) {
+            return $this->nativeEnumType($function->declaringClass) . ' ';
+        }
         return $this->getNativeObjectCppName($function->declaringClass) . ' &';
     }
 
     protected function functionUsesNativeObject(FunctionDef $function): bool
     {
-        if ($this->getNativeObjectReturnType($function) !== null
+        if ($this->isNativeCallback($function->callbackReturn)
+            || $this->nativeContainerResultType($function) !== null
+            || $this->getNativeObjectReturnType($function) !== null
             || $this->getNativeObjectMethodThisType($function) !== null
         ) {
             return true;
         }
         foreach ($function->argInfoList as $argument) {
-            if ($this->getNativeObjectArgumentType($argument) !== null
+            if ($this->isNativeCallback($argument->callbackSignature)
+                || $this->getNativeObjectArgumentType($argument) !== null
                 || $this->isStdContainerType($argument->type)
             ) {
                 return true;
@@ -1372,6 +1620,10 @@ trait NativeClassSupportTrait
         foreach ($function->argInfoList as $argument) {
             $class = $argument->declaredClass ?: $argument->class;
             if (!$argument->nullable && $this->isNativeObjectClass($class)) {
+                if ($this->isNativeEnum($class)) {
+                    $code .= $this->getIndent() . $this->requireNativeValue($class, $argument->name) . ';' . PHP_EOL;
+                    continue;
+                }
                 $code .= $this->getIndent() . 'php::nativeGcRequireObject('
                     . $argument->name . ', "' . addslashes($class) . '");' . PHP_EOL;
             }
@@ -1425,6 +1677,9 @@ trait NativeClassSupportTrait
         }
         if ($expr instanceof Node\Expr\Variable && is_string($expr->name)) {
             return $this->isNativeObjectKnownNonNull($this->parseIdentifier($expr));
+        }
+        if ($expr instanceof Node\Expr\FuncCall && $expr->name instanceof Node\Expr && !$expr->isFirstClassCallable()) {
+            return $this->isNativeObjectClass($this->callbackValueSignature($expr->name)['classes'][0] ?? '');
         }
         if ($expr instanceof Node\Expr\FuncCall
             && ($this->isNameExpr($expr->name) || $this->isFullNameExpr($expr->name))
@@ -1503,6 +1758,32 @@ trait NativeClassSupportTrait
      */
     protected function materializeNativeObjectReceiver(NodeAbstract $expr, string $class): string
     {
+        $site = spl_object_id($expr);
+        if ($expr instanceof Node\Expr\New_ && ($this->context->nativeTemporaryReceivers[$site] ?? null) === $class) {
+            $object = $this->addObjectTmpVar($class);
+            $promotion = [
+                'class' => $class,
+                'slot' => $object . '__native_stack_slot',
+                'allocationId' => $site,
+                'repeated' => true,
+            ];
+            // The slot is declared at this evaluation point. A second
+            // lowering of the same AST node cannot reuse that declaration.
+            unset($this->context->nativeTemporaryReceivers[$site]);
+            $this->context->nativeStackPromotions[$object] = $promotion;
+            try {
+                [$receiver, $beforeStmts, $afterStmts] = $this->parseExprWithCapturedStmts($expr);
+            } finally {
+                unset($this->context->nativeStackPromotions[$object]);
+            }
+            $this->context->nativeStackAliases[$object] = true;
+            $this->appendCapturedStmtLinesToContext($beforeStmts);
+            $this->addBeforeStmtLine($this->nativeStackSlotDeclaration($promotion));
+            $this->addBeforeStmtLine('auto *const ' . $object . ' = ' . $receiver . ';');
+            $this->appendCapturedStmtLinesToContext($afterStmts);
+            $this->markNativeObjectNonNull($object);
+            return $object;
+        }
         [$receiver, $beforeStmts, $afterStmts] = $this->parseExprWithCapturedStmts($expr);
         $this->appendCapturedStmtLinesToContext($beforeStmts);
         // Keep the temporary in the precise root frame while the complete PHP
@@ -1554,12 +1835,13 @@ trait NativeClassSupportTrait
         $finalClass = '';
         $finalType = Type::VAR;
         $nullToken = '__TYPEPHP_NATIVE_NULLSAFE_NULL__';
+        $currentClass = $baseClass;
 
         foreach ($steps as $index => $step) {
             $nullsafe = $step instanceof Node\Expr\NullsafePropertyFetch
                 || $step instanceof Node\Expr\NullsafeMethodCall;
             if ($nullsafe) {
-                $body .= $this->getIndent() . 'if (' . $current . ' == nullptr) { return '
+                $body .= $this->getIndent() . 'if (' . $current . ' == ' . $this->nativeNull($currentClass) . ') { return '
                     . $nullToken . '; }' . PHP_EOL;
             }
 
@@ -1594,11 +1876,12 @@ trait NativeClassSupportTrait
                     );
                 }
                 $next = $this->genTmpVarName();
-                $this->addLocalVar($next, $this->getNativeObjectPointerType($valueClass));
+                $this->addLocalVar($next, $this->getNativeStorageType($valueClass));
                 $this->addNativeObject($next, $valueClass);
                 $body .= $this->getIndent() . $next . ' = ' . $value . ';' . PHP_EOL;
                 $body .= $this->formatCapturedStmtLines($after);
                 $current = $next;
+                $currentClass = $valueClass;
                 continue;
             }
 
@@ -1614,7 +1897,7 @@ trait NativeClassSupportTrait
             if ($after !== []) {
                 if ($this->isNativeObjectClass($finalClass)) {
                     $result = $this->genTmpVarName();
-                    $this->addLocalVar($result, $this->getNativeObjectPointerType($finalClass));
+                    $this->addLocalVar($result, $this->getNativeStorageType($finalClass));
                     $this->addNativeObject($result, $finalClass);
                     $body .= $this->getIndent() . $result . ' = ' . $value . ';' . PHP_EOL;
                 } else {
@@ -1630,8 +1913,8 @@ trait NativeClassSupportTrait
         }
 
         $nativeResult = $this->isNativeObjectClass($finalClass);
-        $returnType = $nativeResult ? $this->getNativeObjectPointerType($finalClass) : Type::VAR;
-        $nullValue = $nativeResult ? 'nullptr' : 'php::null';
+        $returnType = $nativeResult ? $this->getNativeStorageType($finalClass) : Type::VAR;
+        $nullValue = $nativeResult ? $this->nativeNull($finalClass) : 'php::null';
         $body = str_replace($nullToken, $nullValue, $body);
         return '[&]() -> ' . $returnType . ' {' . PHP_EOL
             . $body
@@ -1753,6 +2036,9 @@ trait NativeClassSupportTrait
         if (!$this->isNativeObjectClass($class)) {
             return null;
         }
+        if ($this->isNativeEnum($class) && $method === 'toBool') {
+            return 'static_cast<bool>(' . $this->parseExprAsValue($expr) . ')';
+        }
         return $this->parseMethodCall(new Node\Expr\MethodCall(
             $expr,
             new Node\Identifier($method),
@@ -1819,9 +2105,12 @@ trait NativeClassSupportTrait
 
     protected function getNativeMethodReturnCppType(FunctionDef $function): string
     {
+        if ($this->nativeContainerResultType($function) !== null) {
+            return Type::VOID;
+        }
         return $function->returnsByRef
             ? Type::REF
-            : ($this->getNativeObjectReturnType($function) ?? $function->returnType);
+            : ($this->nativeCallbackType($function->callbackReturn) ?? $this->getNativeObjectReturnType($function) ?? $function->returnType);
     }
 
     protected function getNativeMethodParameterDeclarations(
@@ -1830,7 +2119,8 @@ trait NativeClassSupportTrait
         bool $useDegradedArgumentNames = false,
     ): string
     {
-        $args = [];
+        $result = $this->nativeContainerResultType($function);
+        $args = $result === null ? [] : [$result . ' &typephp_result'];
         $arguments = $parameterCount === null
             ? $function->argInfoList
             : array_slice($function->argInfoList, 0, $parameterCount);
@@ -1869,11 +2159,17 @@ trait NativeClassSupportTrait
 
     protected function getNativeObjectPropertyType(PropertyDef $property): string
     {
+        if (($callback = $this->nativeCallbackType($property->callbackSignature)) !== null) {
+            return $callback;
+        }
+        if ($property->stdContainer !== null) {
+            return $property->stdContainer['decl'];
+        }
         if ($property->nativeStorageType !== '') {
             return $property->nativeStorageType;
         }
         if ($property->type === Type::OBJECT && $this->isNativeObjectClass($property->class)) {
-            return $this->getNativeObjectPointerType($property->class);
+            return $this->getNativeStorageType($property->class);
         }
         return match ($property->type) {
             // These language values use PHPX's boxed Variant ABI. Embedding
@@ -2009,10 +2305,18 @@ trait NativeClassSupportTrait
         $ordered[] = $class;
     }
 
-    protected function genNativeObjectDeclarations(?string $sourceFile = null): string
+    private function hasNativeScalarConstructor(ClassDef $class): bool
     {
-        $this->validateNativeObjectMemberNames();
-        $classes = $this->getNativeObjectClassesInDeclarationOrder();
+        return !$this->debug && !$this->varIntTypes && !$this->bigintTypes && !$this->decimalTypes
+            && NativeScalarConstructor::supports($class);
+    }
+
+    protected function genNativeObjectDeclarations(?string $sourceFile = null, ?ClassDef $stubClass = null): string
+    {
+        if ($stubClass === null) {
+            $this->validateNativeObjectMemberNames();
+        }
+        $classes = $stubClass === null ? $this->getNativeObjectClassesInDeclarationOrder() : [$stubClass];
         if ($sourceFile !== null) {
             $classes = array_values(array_filter(
                 $classes,
@@ -2024,12 +2328,17 @@ trait NativeClassSupportTrait
         }
 
         $code = '// TypePHP Native Object declarations' . PHP_EOL;
-        if ($sourceFile === null) {
+        if ($sourceFile === null && $stubClass === null) {
             $code .= $this->genNativeObjectForwardDeclarations();
         }
 
         foreach ($classes as $class) {
             $name = $this->getNativeObjectCppName($class);
+            if ($class->nativeStub !== null && $stubClass === null) {
+                $code .= '#include <' . $name . '.h>' . PHP_EOL;
+                continue;
+            }
+            $cxx = $class->nativeStub?->isCxxNative() ?? false;
             $usesVirtualClone = $this->nativeObjectUsesVirtualClone($class);
             $usesVtable = $usesVirtualClone || $this->nativeObjectHasVirtualMethods($class);
             $hasNativeDestructor = $this->findNativeObjectMethod(
@@ -2039,18 +2348,25 @@ trait NativeClassSupportTrait
             $parent = $class->extends !== '' && $this->isNativeObjectClass($class->extends)
                 ? ' : public ' . $this->getNativeObjectCppName($class->extends)
                 : '';
+            if ($cxx) {
+                $parent = ' final' . ($class->nativeStub->cppBase === null ? '' : ' : public ' . $class->nativeStub->cppBase);
+            }
             $code .= 'class ' . $name . $parent . ' {' . PHP_EOL;
             $code .= 'public:' . PHP_EOL;
-            $code .= '    explicit ' . $name . '(typephp_native_storage_constructor_t) noexcept;' . PHP_EOL;
+            if (!$cxx) {
+                $code .= '    explicit ' . $name . '(typephp_native_storage_constructor_t) noexcept;' . PHP_EOL;
+            }
             $constructor = $this->findNativeObjectMethod($class->getNamespacedName(false), '__construct');
+            $scalar = $this->hasNativeScalarConstructor($class);
             $code .= '    ' . $name . '(';
             if ($constructor !== null && $constructor->functionDef !== null) {
                 $code .= $this->getNativeMethodParameterDeclarations($constructor->functionDef);
             }
-            $code .= ');' . PHP_EOL;
+            $code .= ($scalar ? ') noexcept;' : ');') . PHP_EOL;
             // The concrete type descriptor invokes the exact destructor, so
             // destruction alone must not add a vptr to an otherwise flat class.
-            $code .= '    ' . ($usesVtable ? 'virtual ' : '') . '~' . $name . '() '
+            $code .= $cxx ? $this->cxxLifetimeDeclarations($name)
+                : '    ' . ($usesVtable ? 'virtual ' : '') . '~' . $name . '() '
                 . ($hasNativeDestructor ? 'noexcept(false)' : 'noexcept')
                 . ($usesVtable
                     && $class->extends !== ''
@@ -2067,15 +2383,19 @@ trait NativeClassSupportTrait
                 ) {
                     continue;
                 }
+                if ($cxx && $property->stdContainer === null) {
+                    $code .= $this->cxxFieldDeclaration($class, $property);
+                    continue;
+                }
                 $type = $this->getNativeObjectPropertyType($property);
-                // PHPX value types own their storage and must be initialized by
-                // their C++ default constructor. PHP-level defaults are applied
-                // by the generated allocation/constructor path, not in this
-                // shared declaration header (which cannot reference file-local
-                // literal tables).
+                // Only storage defaults independent of file-local literal
+                // tables can be emitted in this shared declaration header.
                 $default = null;
                 if ($property->type === Type::OBJECT && $this->isNativeObjectClass($property->class)) {
-                    $default = 'nullptr';
+                    $default = $this->nativeNull($property->class);
+                } elseif ($this->isEmptyNativeArrayField($property)) {
+                    // Do not allocate a mutable hash table just to discard it.
+                    $default = 'php::Array::emptyValue()';
                 } elseif (in_array($property->type, [Type::INT, Type::FLOAT, Type::BOOL], true)) {
                     $default = '0';
                 }
@@ -2086,14 +2406,15 @@ trait NativeClassSupportTrait
                 $code .= ';' . PHP_EOL;
             }
             foreach ($class->methods as $method) {
-                if ($method->flags & Modifiers::ABSTRACT) {
+                if (($method->flags & Modifiers::ABSTRACT) || ($cxx && strtolower($method->name) === '__construct')) {
                     continue;
                 }
                 $function = $method->functionDef;
                 if ($function === null) {
                     continue;
                 }
-                $code .= '    ' . $this->getNativeMethodReturnCppType($function)
+                $code .= '    ' . (($method->flags & Modifiers::STATIC) ? 'static ' : '')
+                    . $this->getNativeMethodReturnCppType($function)
                     . ' ' . $this->getNativeObjectMethodCppName($method->name) . '('
                     . $this->getNativeMethodParameterDeclarations($function) . ');' . PHP_EOL;
             }
@@ -2124,8 +2445,17 @@ trait NativeClassSupportTrait
                 $code .= ';' . PHP_EOL;
             }
             $code .= '};' . PHP_EOL;
-            $code .= 'void ' . $this->getNativeObjectInitializerName($class)
-                . '(' . $name . ' &object);' . PHP_EOL;
+            if ($scalar) {
+                // Keep the proof on the defining header. All callers, including
+                // other translation units, instantiate the same PHPX templates.
+                $code .= 'template <> struct php::NativeScalarObject<' . $name . '> : std::true_type {};' . PHP_EOL;
+            }
+            if ($cxx) {
+                $code .= $this->cxxLayoutChecks($class, $name);
+            } else {
+                $code .= 'void ' . $this->getNativeObjectInitializerName($class)
+                    . '(' . $name . ' &object);' . PHP_EOL;
+            }
             $code .= 'void ' . $name . '__gc_trace(void *object, php::NativeMarker &marker);' . PHP_EOL;
             $code .= 'extern const php::NativeTypeDescriptor '
                 . $this->getNativeObjectDescriptorName($class) . ';' . PHP_EOL . PHP_EOL;
@@ -2153,11 +2483,6 @@ trait NativeClassSupportTrait
         return $slots;
     }
 
-    protected function nativeStaticPropertyType(PropertyDef $property): string
-    {
-        return $property->stdContainer['decl'] ?? $this->getNativeObjectPropertyType($property);
-    }
-
     protected function genNativeObjectForwardDeclarations(): string
     {
         $classes = $this->getNativeObjectClassesInDeclarationOrder();
@@ -2172,34 +2497,42 @@ trait NativeClassSupportTrait
         if ($statics !== []) {
             $code .= 'namespace ' . $this->getProjectNamespace() . ' {' . PHP_EOL;
             foreach ($statics as $symbol => $property) {
-                $code .= $this->nativeStaticPropertyType($property) . ' &get_' . $symbol . '();' . PHP_EOL;
+                $code .= $this->getNativeObjectPropertyType($property) . ' &get_' . $symbol . '();' . PHP_EOL;
             }
             $code .= '}' . PHP_EOL;
         }
         return $code . PHP_EOL;
     }
 
-    protected function genNativeObjectRuntimeDefinition(ClassDef $class): string
+    private function genNativeObjectConstruction(ClassDef $class, string $inline): string
     {
         $cpp = $this->getNativeObjectCppName($class);
-        $prefix = $cpp . '__gc';
         $hasNativeDestructor = $this->findNativeObjectMethod(
             $class->getNamespacedName(false),
             '__destruct',
         ) !== null;
         $code = '';
-        $code .= 'void ' . $this->getNativeObjectInitializerName($class)
+        $code .= $inline . 'void ' . $this->getNativeObjectInitializerName($class)
             . '(' . $cpp . ' &this_) {' . PHP_EOL;
         if ($class->extends !== '' && $this->isNativeObjectClass($class->extends)) {
             $code .= '    ' . $this->getNativeObjectInitializerName($class->extends)
                 . '(this_);' . PHP_EOL;
         }
         foreach ($class->properties as $property) {
-            if ($property->isStatic() || $property->default === null) {
+            if ($property->isStatic()) {
+                continue;
+            }
+            if (($property->stdContainer['kind'] ?? '') === 'array'
+                && ($initial = $this->getStdContainerDefaultValueExpr($property->stdContainer['type'])) !== null
+            ) {
+                $field = $this->getNativeObjectPropertyCppName($property, $class);
+                $code .= "    php::initializeStdContainer(this_.{$field}, {$initial});" . PHP_EOL;
+            }
+            if ($property->default === null || $this->isEmptyNativeArrayField($property)) {
                 continue;
             }
             if ($property->type === Type::OBJECT && $this->isNativeObjectClass($property->class)) {
-                $value = 'nullptr';
+                $value = $this->isNativeEnum($property->class) ? $property->default : 'nullptr';
             } else {
                 $value = $property->default;
             }
@@ -2209,41 +2542,60 @@ trait NativeClassSupportTrait
         $baseConstructor = $class->extends !== '' && $this->isNativeObjectClass($class->extends)
             ? ' : ' . $this->getNativeObjectCppName($class->extends) . '(typephp_native_storage_constructor_t{})'
             : '';
-        $code .= $cpp . '::' . $cpp . '(typephp_native_storage_constructor_t) noexcept'
+        $code .= $inline . $cpp . '::' . $cpp . '(typephp_native_storage_constructor_t) noexcept'
             . $baseConstructor . ' {}' . PHP_EOL . PHP_EOL;
 
         $constructor = $this->findNativeObjectMethod($class->getNamespacedName(false), '__construct');
         $constructorFunction = $constructor?->functionDef;
-        $code .= $cpp . '::' . $cpp . '(';
+        $code .= $inline . $cpp . '::' . $cpp . '(';
         if ($constructorFunction !== null) {
             $code .= $this->getNativeMethodParameterDeclarations($constructorFunction);
         }
-        $code .= ')' . $baseConstructor . ' {' . PHP_EOL;
-        $code .= '    PHPX_TRY {' . PHP_EOL;
-        $code .= '        ' . $this->getNativeObjectInitializerName($class) . '(*this);' . PHP_EOL;
-        if ($constructorFunction !== null) {
-            $code .= '        this->' . $this->getNativeObjectMethodCppName('__construct') . '('
-                . implode(', ', $this->getNativeMethodArgumentNames($constructorFunction)) . ');' . PHP_EOL;
+        $scalar = $this->hasNativeScalarConstructor($class);
+        $code .= ($scalar ? ') noexcept' : ')') . $baseConstructor . ' {' . PHP_EOL;
+        $indent = $scalar ? '    ' : '        ';
+        if (!$scalar) {
+            $code .= '    PHPX_TRY {' . PHP_EOL;
         }
-        $code .= '    } PHPX_CATCH_ALL {' . PHP_EOL;
-        $code .= '        php::nativeConstructorFailed();' . PHP_EOL;
-        $code .= '    }' . PHP_EOL;
+        $code .= $indent . $this->getNativeObjectInitializerName($class) . '(*this);' . PHP_EOL;
+        if ($constructorFunction !== null) {
+            $call = 'this->' . $this->getNativeObjectMethodCppName('__construct') . '('
+                . implode(', ', $this->getNativeMethodArgumentNames($constructorFunction)) . ')';
+            $code .= $indent . $this->externalNativeCall($class, $call, '__construct') . ';' . PHP_EOL;
+        }
+        if (!$scalar) {
+            $code .= '    } PHPX_CATCH_ALL {' . PHP_EOL;
+            $code .= '        php::nativeConstructorFailed();' . PHP_EOL;
+            $code .= '    }' . PHP_EOL;
+        }
         $code .= '}' . PHP_EOL . PHP_EOL;
 
-        $code .= $cpp . '::~' . $cpp . '() '
+        $code .= $inline . $cpp . '::~' . $cpp . '() '
             . ($hasNativeDestructor ? 'noexcept(false)' : 'noexcept') . ' {' . PHP_EOL;
         if ($class->hasMethod('__destruct')) {
             $code .= '    __typephp_finalize_destructor();' . PHP_EOL;
         }
         $code .= '}' . PHP_EOL . PHP_EOL;
+        return $code;
+    }
+
+    protected function genNativeObjectRuntimeDefinition(ClassDef $class): string
+    {
+        $cpp = $this->getNativeObjectCppName($class);
+        $prefix = $cpp . '__gc';
+        $cxx = $class->nativeStub?->isCxxNative() ?? false;
+        $inline = $class->nativeStub !== null && !$cxx ? 'inline ' : '';
+        $local = $inline ?: 'static ';
+        $code = $cxx ? '' : $this->genNativeObjectConstruction($class, $inline);
         if ($class->hasMethod('__destruct')) {
-            $code .= 'void ' . $cpp . '::__typephp_finalize_destructor() {' . PHP_EOL;
+            $code .= $inline . 'void ' . $cpp . '::__typephp_finalize_destructor() {' . PHP_EOL;
             $code .= '    if (!__typephp_destructor_state.beginFinalize()) {' . PHP_EOL;
             $code .= '        return;' . PHP_EOL;
             $code .= '    }' . PHP_EOL;
-            $code .= '    ' . $this->getNativeObjectMethodCppName('__destruct') . '();' . PHP_EOL;
+            $call = $this->getNativeObjectMethodCppName('__destruct') . '()';
+            $code .= '    ' . $this->externalNativeCall($class, $call, '__destruct') . ';' . PHP_EOL;
             $code .= '}' . PHP_EOL . PHP_EOL;
-            $code .= 'void ' . $cpp . '::__typephp_suppress_destructor() noexcept {' . PHP_EOL;
+            $code .= $inline . 'void ' . $cpp . '::__typephp_suppress_destructor() noexcept {' . PHP_EOL;
             $code .= '    __typephp_destructor_state.suppress();' . PHP_EOL;
             $code .= '}' . PHP_EOL . PHP_EOL;
         }
@@ -2258,6 +2610,15 @@ trait NativeClassSupportTrait
                         array_slice($slotFunction->argInfoList, 0, $arity),
                     );
                     $methodFunction = $method->functionDef;
+                    // A call through a PHP base declaration may dispatch to a C++ override.
+                    if ($methodFunction->stub && !$slotFunction->stub) {
+                        foreach ($args as $index => $argument) {
+                            $args[$index] = $this->checkNativeStubArgument($methodFunction->argInfoList[$index], $argument);
+                        }
+                    }
+                    if ($this->nativeContainerResultType($slotFunction) !== null) {
+                        array_unshift($args, 'typephp_result');
+                    }
                     $methodNativeName = $this->getNativeName(
                         $method->name,
                         $class->namespace,
@@ -2266,12 +2627,14 @@ trait NativeClassSupportTrait
                     for ($i = $arity; $i < count($methodFunction->argInfoList); $i++) {
                         $args[] = $this->genDefaultArgumentExpr($methodNativeName, $i);
                     }
-                    $code .= $returnType . ' ' . $cpp . '::'
+                    $code .= $inline . $returnType . ' ' . $cpp . '::'
                         . $this->getNativeVirtualMethodName($slotClass, $method->name)
                         . '(' . $this->getNativeMethodParameterDeclarations($slotFunction, $arity) . ') {' . PHP_EOL;
                     $call = 'this->' . $this->getNativeObjectMethodCppName($method->name)
                         . '(' . implode(', ', $args) . ')';
-                    $code .= '    ' . ($returnType === Type::VOID ? '' : 'return ') . $call . ';' . PHP_EOL;
+                    $call = $this->externalNativeCall($class, $call, $method->name);
+                    $code .= '    ' . ($returnType === Type::VOID ? '' : 'return ')
+                        . $this->checkNativeStubResult($methodFunction, $call) . ';' . PHP_EOL;
                     $code .= '}' . PHP_EOL . PHP_EOL;
                 }
             }
@@ -2282,22 +2645,23 @@ trait NativeClassSupportTrait
             $cloneMethod = $this->findNativeObjectMethod($class->getNamespacedName(false), '__clone');
             if ($cloneMethod !== null) {
                 $declaringClass = $this->getClass($cloneMethod->functionDef->declaringClass);
-                $initializer = 'this_.' . $this->getNativeObjectMethodCppName('__clone') . '(); ';
+                $call = 'this_.' . $this->getNativeObjectMethodCppName('__clone') . '()';
+                $initializer = $this->externalNativeCall($declaringClass, $call, '__clone') . '; ';
             }
-            $code .= $cpp . ' *' . $cpp . '::' . self::NATIVE_VIRTUAL_CLONE_METHOD . '() const {' . PHP_EOL;
+            $code .= $inline . $cpp . ' *' . $cpp . '::' . self::NATIVE_VIRTUAL_CLONE_METHOD . '() const {' . PHP_EOL;
             $code .= '    return php::nativeClone<' . $cpp . '>('
                 . $this->getNativeObjectDescriptorName($class) . ', *this, '
                 . '[&](auto &this_) { ' . $initializer . '});' . PHP_EOL;
             $code .= '}' . PHP_EOL . PHP_EOL;
         }
-        $code .= 'void ' . $prefix . '_trace(void *object, php::NativeMarker &marker) {' . PHP_EOL;
+        $code .= $inline . 'void ' . $prefix . '_trace(void *object, php::NativeMarker &marker) {' . PHP_EOL;
         $hasParentTrace = $class->extends !== '' && $this->isNativeObjectClass($class->extends);
         $nativeProperties = array_filter(
             $class->properties,
             fn (PropertyDef $property): bool => !$property->isStatic()
                 && !$this->isNativeObjectInheritedPropertyRedeclaration($class, $property)
-                && $property->type === Type::OBJECT
-                && $this->isNativeObjectClass($property->class),
+                && ($this->isNativePointerClass($property->stdContainer['class'] ?? '')
+                    || ($property->type === Type::OBJECT && $this->isNativePointerClass($property->class))),
         );
         if ($hasParentTrace || $nativeProperties !== []) {
             $code .= '    auto &this_ = *static_cast<' . $cpp . ' *>(object);' . PHP_EOL;
@@ -2311,7 +2675,13 @@ trait NativeClassSupportTrait
                 . PHP_EOL;
         }
         foreach ($nativeProperties as $property) {
-            $code .= '    marker.mark(this_.' . $this->getNativeObjectPropertyCppName($property, $class) . ');' . PHP_EOL;
+            $field = 'this_.' . $this->getNativeObjectPropertyCppName($property, $class);
+            if ($property->stdContainer !== null) {
+                // Follow the owner's edges, never register a field as a separate root.
+                $code .= "    for (const auto &entry : {$field}) { php::markNativeContainerEntry(entry, marker); }" . PHP_EOL;
+            } else {
+                $code .= "    marker.mark({$field});" . PHP_EOL;
+            }
         }
         $code .= '}' . PHP_EOL;
 
@@ -2330,7 +2700,7 @@ trait NativeClassSupportTrait
             $destructorClass = $this->getClass($destructorClass->extends);
         }
         if ($destructors !== []) {
-            $code .= 'static void ' . $prefix . '_finalize(void *object) {' . PHP_EOL;
+            $code .= $local . 'void ' . $prefix . '_finalize(void *object) {' . PHP_EOL;
             if (count($destructors) === 1) {
                 [$destructor, $destructorCpp] = $destructors[0];
                 $code .= '    static_cast<' . $destructorCpp . ' *>(object)->'
@@ -2346,17 +2716,17 @@ trait NativeClassSupportTrait
             $code .= '}' . PHP_EOL;
         }
         if ($destructors !== []) {
-            $code .= 'static void ' . $prefix . '_suppress_finalize(void *object) noexcept {' . PHP_EOL;
+            $code .= $local . 'void ' . $prefix . '_suppress_finalize(void *object) noexcept {' . PHP_EOL;
             foreach ($destructors as [, $destructorCpp]) {
                 $code .= '    static_cast<' . $destructorCpp
                     . ' *>(object)->__typephp_suppress_destructor();' . PHP_EOL;
             }
             $code .= '}' . PHP_EOL;
         }
-        $code .= 'static void ' . $prefix . '_destroy(void *object) noexcept {' . PHP_EOL;
+        $code .= $local . 'void ' . $prefix . '_destroy(void *object) noexcept {' . PHP_EOL;
         $code .= '    static_cast<' . $cpp . ' *>(object)->~' . $cpp . '();' . PHP_EOL;
         $code .= '}' . PHP_EOL;
-        $code .= 'const php::NativeTypeDescriptor ' . $this->getNativeObjectDescriptorName($class) . ' = {' . PHP_EOL;
+        $code .= $inline . 'const php::NativeTypeDescriptor ' . $this->getNativeObjectDescriptorName($class) . ' = {' . PHP_EOL;
         $code .= '    "' . addslashes($class->getNamespacedName(false)) . '",' . PHP_EOL;
         $code .= '    sizeof(' . $cpp . '),' . PHP_EOL;
         $code .= '    alignof(' . $cpp . '),' . PHP_EOL;

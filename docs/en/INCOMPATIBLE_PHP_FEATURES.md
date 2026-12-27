@@ -16,6 +16,7 @@ incompatible with or more restrictive than standard PHP.
 
 ## Declarations and types
 
+- [Built-in generics](GENERICS.md) are available only in TypePHP AOT sources. ZendVM and OPcache cannot parse this syntax directly. Only six built-in containers, `std::func` and the corresponding conversion methods support type arguments. Nested and user-defined generics are unsupported.
 - Variable variables `$$var` are not supported.
 - PHP 8.5 `#[NoDiscard]` is not supported yet.
 - The PHP 8.5 `(void)` cast is supported for explicitly discarding a value; the
@@ -51,9 +52,9 @@ incompatible with or more restrictive than standard PHP.
 - TypePHP forbids attributes on global or namespaced constant declarations; PHP
   8.5 global constant attributes are out of scope. Class constant attributes are
   not affected by this restriction.
-- A `.stub.php` file only declares Zend ABI symbols supplied by external C++ and
-  must not use `#[Native]` on its classes. Native Class object layouts must be
-  generated and owned by the TypePHP compiler.
+- For `#[Native]` classes in `.stub.php`, TPC generates the layout and external C++
+  implements the methods. Classes with `#[CxxExtends]` or `#[CxxType]` are implicitly
+  `final` and disallow PHP inheritance and cloning. See [C++ Native Class](CXX_NATIVE_CLASS.md).
 - Returning by reference from closures or arrow functions is not supported.
 - PHP 8.5 `static function` expressions in global constants, class constants,
   parameter defaults, or property defaults are not supported yet. Closures
@@ -175,7 +176,7 @@ incompatible with or more restrictive than standard PHP.
 
 ## Object model
 
-- Method devirtualization uses the current compilation's class hierarchy in bin/ext/lib builds. External ZendPHP code or separately compiled TypePHP consumers inheriting a TypePHP class must not override its methods, even if its stub does not declare them final. Compile overriding subclasses together with their bases; see [class inheritance](CLASS_INHERITANCE.md#method-dispatch-and-devirtualization).
+- In `bin` and `ext` builds, compile overriding subclasses together with their bases. In `lib` builds, separately compiled TypePHP consumers may override eligible exported methods using the matching stub. See [class inheritance](CLASS_INHERITANCE.md#method-dispatch-and-devirtualization).
 - Reserved keyword methods such as `toInt()`, `toString()`, and `toArray()` are
   resolved before ordinary object methods, except that a TypePHP-compiled class
   declaring `toInt/toFloat/toString/toBool/toArray` with the exact keyword

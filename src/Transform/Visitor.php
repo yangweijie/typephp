@@ -80,9 +80,31 @@ class Visitor extends NodeVisitorAbstract
         if ($node instanceof Node\Scalar\MagicConst\Namespace_) {
             return new Node\Scalar\String_($this->namespaceMagicName, $node->getAttributes());
         }
+        // Bind paths before a trait's AST is copied into another source file.
+        if ($this->sourceFile !== '' && $node instanceof Node\Scalar\MagicConst\Dir) {
+            return new Node\Scalar\String_(dirname($this->sourceFile), $node->getAttributes());
+        }
+        if ($this->sourceFile !== '' && $node instanceof Node\Scalar\MagicConst\File) {
+            return new Node\Scalar\String_($this->sourceFile, $node->getAttributes());
+        }
 
         $this->guard($node, static fn () => CompileTimeAttribute::validateNode($node));
         $this->guard($node, static fn () => NativeClassAttributeLowering::lower($node), 'Native');
+        // Record eligible storage before validating individual declarations.
+        if ($node instanceof Node\Expr\MethodCall) {
+            $this->guard($node, static fn () => NativePropertyTypeLowering::lowerAlgorithm($node));
+        }
+        if ($node instanceof Stmt\Class_ && NativeClassAttributeLowering::isNative($node)) {
+            $this->guard(
+                $node,
+                static fn () => NativePropertyTypeLowering::lowerClass($node),
+                'Native',
+            );
+        }
+        if ($node instanceof Node\Param || $node instanceof Stmt\Property || $node instanceof Stmt\ClassConst
+            || $node instanceof Node\FunctionLike || $node instanceof Stmt\Enum_) {
+            $this->guard($node, static fn () => NativePropertyTypeLowering::validateDeclaration($node));
+        }
         $this->guard($node, static fn () => FunctionAttributeLowering::lower($node));
         $this->guard($node, static fn () => GetterLowering::validateTarget($node), 'Getter');
         $this->guard($node, static fn () => PropertyMethodLowering::validateTarget($node));
@@ -129,13 +151,6 @@ class Visitor extends NodeVisitorAbstract
 
         $methods = [];
         $classReadonly = $node instanceof Stmt\Class_ && $node->isReadonly();
-        if ($node instanceof Stmt\Class_ && NativeClassAttributeLowering::isNative($node)) {
-            $this->guard(
-                $node,
-                static fn () => NativePropertyTypeLowering::lowerClass($node),
-                'Native',
-            );
-        }
         foreach ($node->stmts as $stmt) {
             if ($stmt instanceof Stmt\Property) {
                 foreach (PropertyHookLowering::lowerProperty($stmt) as $method) {

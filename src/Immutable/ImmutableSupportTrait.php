@@ -118,8 +118,23 @@ trait ImmutableSupportTrait
             || $type === Type::OBJECT;
     }
 
-    protected function assertImmutableMutationTarget(NodeAbstract $target): void
+    protected function assertStringOffsetWritable(NodeAbstract $target): void
     {
+        for ($dim = $target; $dim instanceof Node\Expr\ArrayDimFetch; $dim = $dim->var) {
+            if ($this->detectTypeOfExpr($dim->var) === Type::STR) {
+                $this->fatalError($dim, 'Cannot modify string offsets: strings are immutable. Use std::buffer() instead');
+            }
+        }
+    }
+
+    protected function assertImmutableMutationTarget(NodeAbstract $target, bool $simpleAssignment = false): void
+    {
+        $this->assertStringOffsetWritable($target);
+        if (!$simpleAssignment && ($this->callbackPropertySignature($target) !== null
+            || ($target instanceof Node\Expr\Variable && is_string($target->name)
+                && isset($this->context->callbackSignatures[$this->escapeVarName($target->name)])))) {
+            $this->fatalError($target, 'std::func only allows assignment of a matching callback');
+        }
         if ($target instanceof Node\Expr\List_ || $target instanceof Node\Expr\Array_) {
             foreach ($target->items as $item) {
                 if ($item !== null) {

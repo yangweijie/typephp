@@ -13,9 +13,12 @@
 
 ## 声明与类型
 
+- 字符串是不可变的值。可以读取字节，但禁止修改字符串下标或对其取引用。需要写入时请使用[可写缓冲区](BUFFER.md)。
+- [内置泛型](GENERICS.md)仅供 TypePHP AOT 源文件使用。直接交给 ZendVM 或 OPcache 的文件不能使用泛型语法。仅支持六种内置容器、`std::func` 和对应的转换关键词方法，禁止泛型嵌套和用户自定义泛型。
 - 不支持可变变量 `$$var`。
 - 暂不支持 PHP 8.5 `#[NoDiscard]`。
 - 支持 PHP 8.5 `(void)` 显式丢弃语句；操作数仍会求值并保留副作用，不能在赋值、返回、参数或条件等值上下文中使用。
+- 枚举项是单例，不能克隆。编译器能确定目标是枚举项时，直接报编译错误。例如 `clone Suit::Hearts`。如果目标的具体类型只能在运行时确定，克隆枚举项会抛出 `Error`。
 - PHP 8.5 `clone()` / clone-with 依赖实际链接的 `libphp` 版本不低于 8.5。公开、动态、private/protected/readonly 和 property hook 属性，以及调用顺序、错误传播和 callable 路径均有 PHPT 覆盖。
 - PHP 8.4 property hooks 会编译为 AOT getter/setter，并注册对应的 Zend hook 元数据；直接属性读写、Reflection 和对象遍历均受支持。当前不支持对 hook 属性取引用。
 - Interface property hook 暂不支持为 `set` 显式声明参数；应使用隐式的 setter value 参数。
@@ -23,7 +26,7 @@
 - 支持 `private(set)` 与 `protected(set)` 非对称属性可见性，包括 constructor property promotion；Zend-backed 对象通过 PHP 8.4+ 类级 object handler 执行作用域检查，并保留 promoted/set visibility/implicit final 反射标志；Native 对象通过编译期访问检查执行同等作用域规则。
 - 支持 final constructor property promotion，但 TypePHP 要求同时显式声明 `public`、`protected` 或 `private`；不接受 PHP 8.5 的 `final int $value` 隐式 public promotion 写法。该语法作为 TypePHP 扩展不受所链接 `libphp` 的源码语法版本限制，使用 PHP 8.4 `libphp.so` 时仍然可用。
 - TypePHP 禁止在全局或命名空间常量声明上使用 attributes；PHP 8.5 global constant attributes 不在支持范围内。class constant attributes 不受此限制。
-- `.stub.php` 只声明由外部 C++ 提供的 Zend ABI 符号，禁止对其中的类使用 `#[Native]`；Native Class 的对象布局必须由 TypePHP 编译器生成并持有。
+- `.stub.php` 中的 `#[Native]` 类由 TPC 生成对象布局，由外部 C++ 实现方法。带 `#[CxxExtends]` 或 `#[CxxType]` 的类隐式为 `final`，禁止 PHP 继承和克隆。详见 [C++ Native Class](CXX_NATIVE_CLASS.md)。
 - 不支持闭包或箭头函数按引用返回。
 - 暂不支持 PHP 8.5 在全局常量、类常量、参数默认值或属性默认值中使用 `static function`；初始化表达式内嵌套的闭包同样会在编译期被拒绝。
 - `__construct()` 不允许返回值。
@@ -78,7 +81,7 @@
 
 ## 对象模型
 
-- 方法去虚化以本次编译范围内的继承图为准，适用于 bin/ext/lib。外部 ZendPHP 代码或另行编译的 TypePHP 项目继承 TypePHP 类时，不可覆盖其方法；stub 未标记 final 不代表支持外部覆盖。需要覆盖的继承关系必须一起编译，详见[类继承规则](CLASS_INHERITANCE.md#方法分派与去虚化)。
+- `bin` 和 `ext` 模式下，需要重写方法的子类应与基类一起编译。`lib` 模式允许单独编译的 TypePHP 使用方通过配套 stub 重写导出类中允许重写的方法，详见[类继承规则](CLASS_INHERITANCE.md#方法分派与去虚化)。
 - `toInt()`、`toString()`、`toArray()` 等保留关键词方法先于普通对象方法解析；例外：由 TypePHP 编译的 class 若以与关键词完全一致的签名（public、非 static、无参数、返回类型完全一致且不可为 nullable）声明了 `toInt/toFloat/toString/toBool/toArray`，则调用该类自己的方法；其他签名一律编译报错。
 - `toAny()` 和 `toRef()` 是不可覆盖的 TypePHP 关键词方法，普通 class-like 声明不得定义同名方法；`toInt/toFloat/toString/toBool/toArray` 允许 class 自行实现，但签名必须与关键词完全一致（方法名按 PHP 规则大小写不敏感）。Native class 仅可显式定义返回 `mixed/any` 的 `toAny()` 转换方法，不提供隐式转换；Native class 不支持 `toRef()`。
 - 固定值类型属性未显式初始化时使用类型零值，不保留 ZendPHP 的完整 uninitialized 状态；因此 `??` 等依赖 uninitialized 状态的表达式可能不同。
@@ -95,7 +98,7 @@
   整数除零/取模零触发 SIGFPE，有符号溢出不会提升为 float，float 除零得到 `inf`/`nan`
   而不是抛出 `DivisionByZeroError`。需要 PHP 语义时请使用 `var int` / `var float`。
   `array + mixed` 等可能合法的组合仍在运行时检查；数组比较和逻辑运算不受此限制。
-- 动态维度写入使用 PHPX 的 array/object/string 抽象。当 key 表达式、
+- 动态维度写入使用 PHPX 的 array/object 抽象。当 key 表达式、
   `ArrayAccess` 回调或右值在读写阶段之间重新绑定 container/key 时，不承诺
   复刻 ZendVM 的全部行为。不支持的标量 container 会抛出稳定、统一的 PHPX
   错误，而不是复刻 Zend 的全部转换、废弃警告和诊断细节。

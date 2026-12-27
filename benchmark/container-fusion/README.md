@@ -1,0 +1,224 @@
+# Std container algorithm fusion
+
+Run from the TypePHP repository root with a matching PHP-X SDK. Compile with TPC because the workload uses TypePHP generics.
+
+```sh
+php bin/tpc.php benchmark/container-fusion/workload.php --job 1 --optimize 2 --output ./container-fusion
+./container-fusion
+```
+
+On Windows, use `.\container-fusion.exe` for the output and executable path.
+
+All variants share a Vector of 1,048,576 `uint16` values repeating 0 through 65,535. For the two- and five-stage Vector cases, the staged path assigns each intermediate result to a local variable. The fused path chains identical callbacks. The five-stage case narrows to `uint8` before the second filter. Before timing, the program checks both result lengths and compares every element.
+
+Each run discards one warm-up pair, then alternates the order of the two paths over nine pairs of batches. Each batch times 12 calls using `hrtime(true)`, including reading the length and last element. The reported time per call is the median batch average. Input construction and element comparisons are excluded.
+
+## Local results / 本地结果
+
+Windows x64, Intel Core i7-7700HQ, MSVC 14.52 (`/O2`), PHP 8.5.13 ZTS. Each time below is the median of five independent runs. Speedup is the ratio of the two medians.
+
+| Pipeline / 调用链 | Output / 元素数 | Staged / 分阶段 | Fused / 融合 | Speedup / 加速比 |
+| --- | ---: | ---: | ---: | ---: |
+| filter → map | 524,288 | 4.114 ms | 2.533 ms | 1.62× |
+| map → filter → map → filter → map | 262,144 | 9.529 ms | 2.187 ms | 4.36× |
+
+For the scalar results, the baseline already fuses `filter → map`. It stores one Vector before calling `reduce()` or `count()`. The chained version consumes each surviving element directly. Before timing, both variants must produce the exact results below. Each table uses a separate set of five runs on the same machine.
+
+| Pipeline / 调用链 | Result / 结果 | Stored Vector / 保存结果 | Fused / 融合 | Speedup / 加速比 |
+| --- | ---: | ---: | ---: | ---: |
+| filter → map → reduce | 14,316,470,272 | 2.821 ms | 0.860 ms | 3.28× |
+| filter → map → count | 524,288 | 2.325 ms | 0.533 ms | 4.36× |
+
+The search benchmark compares `indexOf()` on a stored Vector with the same query fused into `filter → map`. The input repeats every 65,536 elements. Searching for `32762` matches at zero-based index 32,766 after reading 32,767 source elements (about 3.1%). Searching for `32768` requires scanning all 1,048,576 elements. Both paths verify the expected indices before timing.
+
+| Query / 查询 | Index / 下标 | Stored Vector / 保存结果 | Fused / 融合 | Speedup / 加速比 |
+| --- | ---: | ---: | ---: | ---: |
+| `indexOf(32762)` | 32,766 | 2.454 ms | 0.029 ms | ≈85× |
+| `indexOf(32768)` | -1 | 2.660 ms | 0.842 ms | 3.16× |
+
+Ratios use the displayed medians rounded to 0.001 ms. The early hit benefits from skipping most of the input. The miss measures a full scan without allocating a result Vector.
+
+Inspect the generated `workload.cc`. The two Vector pipelines each call `stdTransformFused` once. Their staged equivalents call `stdTransform` two and five times respectively. Both `fusedSum` and `fusedCount` call `stdReduce` once without a Vector transform. `fusedIndex` calls `stdIndexOfFused` once. The C++ optimizer can discard unused mapping results when counting. Results vary with compiler, hardware and filter selectivity.
+
+## 复现方法
+
+在 TypePHP 仓库根目录使用匹配的 PHP-X SDK，运行上面的命令。示例使用 TypePHP 泛型，需先用 TPC 编译。Windows 下将输出路径和运行路径改为 `.\container-fusion.exe`。
+
+所有用例共用 1,048,576 个 `uint16` 元素，取值从 0 到 65,535 循环。第一张表的分阶段写法用局部变量保存每一步的结果，融合写法直接串联相同的闭包。五阶段用例在第二次筛选前将元素转为 `uint8`。计时前会校验结果长度并逐项比较。
+
+每次运行先预热一轮，再测九轮，每轮交替两种写法的先后顺序。每批调用 12 次，使用 `hrtime(true)` 计时，包含读取结果长度和末项的时间，不含输入构造和逐项校验。程序输出各批单次平均耗时的中位数。表中每列取五次独立运行的中位数，加速比为两列中位数之比。
+
+第二张表的对照组已经融合 `filter → map`，将生成的 Vector 存入局部变量后再调用 `reduce()` 或 `count()`。直接串联时无需保存这个 Vector。程序在计时前校验两种写法的精确结果。每张表均在同一台机器上独立运行五次。
+
+第三张表比较保存 `filter → map` 的结果后查找与直接串联 `indexOf()` 的耗时。输入每 65,536 个元素重复一次。查找 `32762` 时，读取 32,767 个输入元素（约 3.1%）就会命中，结果下标为 32,766。查找 `32768` 时，需要扫描全部 1,048,576 个元素，结果为 `-1`。计时前会校验两种写法返回的下标。加速比按表中保留三位小数的耗时中位数计算。提前命中的收益与命中位置密切相关，未命中的结果反映了完整扫描时省去结果 Vector 的收益。
+
+可检查生成的 `workload.cc`。第一张表的两条融合链分别只调用一次 `stdTransformFused`，分阶段对照组分别调用两次和五次 `stdTransform`。第二张表的 `fusedSum` 和 `fusedCount` 各调用一次 `stdReduce`，均不创建结果 Vector。第三张表的 `fusedIndex` 只调用一次 `stdIndexOfFused`。计数时，C++ 优化器还可以消除未使用的映射结果。实际收益随编译器、硬件和筛选比例而变。
+
+## Map and OrderedMap / 映射容器
+
+```sh
+php bin/tpc.php benchmark/container-fusion/map-workload.php --job 1 --optimize 2 --output ./map-fusion
+./map-fusion
+```
+
+On Windows use `.\map-fusion.exe`. The workload inserts 65,536 `uint16` key-value pairs with keys and values ranging from 0 to 65,535. Input construction is outside the timed region. Each case alternates the two paths over one warm-up pair and nine measured pairs of five calls per path. Each batch checks its total. The times below are medians of the per-run median times over five independent runs on the machine above.
+
+| Pipeline / 调用链 | Staged / 分阶段 | Fused / 融合 | Speedup / 加速比 |
+| --- | ---: | ---: | ---: |
+| Map `values → reduce` | 0.247 ms | 0.142 ms | 1.74× |
+| Map `values → filter → map → reduce` | 0.513 ms | 0.444 ms | 1.16× |
+| OrderedMap `filter → map → reduce` | 18.156 ms | 0.750 ms | 24.21× |
+
+The first row sums all values (2,147,450,880). The other two keep the lower half, multiply each value by three, narrow to `uint16` and sum the results (894,779,392). Both Map baselines save a Vector from `values()`. The second baseline already fuses its subsequent Vector operations. The OrderedMap baseline constructs two intermediate trees, each with 32,768 entries. Removing those allocations accounts for a much larger gain. Hash layout, selectivity and hardware affect the measured speedup.
+
+Windows 下将输出和运行路径改为 `.\map-fusion.exe`。程序插入 65,536 个 `uint16` 键值对，键和值均为 0 到 65,535。计时不含输入构造。预热一轮后交替测量九轮，每批调用五次并校验总和。表中耗时为同一台机器上五次独立运行所得中位数的中位数。
+
+第一行对全部元素求和，结果为 2,147,450,880。其余两行保留较小的一半，逐项乘以三并转为 `uint16` 后求和，结果为 894,779,392。两组 Map 对照都保存了 `values()` 返回的 Vector，第二组后续的 Vector 操作已融合。OrderedMap 对照会创建两棵各有 32,768 个节点的中间树，省掉这些分配带来的收益更大。哈希表布局、筛选比例和硬件都会影响实测结果。
+
+## Native objects / 原生对象
+
+```sh
+php bin/tpc.php benchmark/container-fusion/native-workload.php --job 1 --optimize 2 --output ./native-fusion
+./native-fusion
+```
+
+Use `.\native-fusion.exe` on Windows. Both paths read the same 131,072 distinct Native objects. The `uint16` field `id` ranges from 0 to 65,535 twice. Construction is outside the timed region. The staged path saves the filtered object Vector and, for the sum, a second Vector of mapped `uint16` values. The fused path reads the fields directly while keeping the source container rooted for the traversal.
+
+| Pipeline / 调用链 | Staged / 分阶段 | Fused / 融合 | Speedup / 加速比 |
+| --- | ---: | ---: | ---: |
+| `filter → count` | 2.196 ms | 0.511 ms | 4.30× |
+| `filter → map → reduce` | 3.357 ms | 0.667 ms | 5.03× |
+
+The filter keeps 65,536 objects with `id < 32768`. The map multiplies each ID by three and narrows to `uint16` before the addition, yielding 1,789,558,784. Every batch checks its total. The same machine and timing protocol as the map benchmark were used, with five calls per batch, one warm-up pair, nine measured pairs in alternating order and five independent runs. Speedups are ratios of the median times and depend on object layout and selectivity.
+
+Windows 下将输出和运行路径改为 `.\native-fusion.exe`。两种写法共用 131,072 个不同的原生对象，`uint16` 字段 `id` 从 0 到 65,535 循环两次。对象创建不计时。分阶段写法保存筛选后的对象 Vector，求和时还会保存映射后的 `uint16` Vector。融合写法直接读取属性，遍历期间将源容器登记为 GC 根。
+
+筛选条件 `id < 32768` 保留 65,536 个对象。求和前先把每个 ID 乘以三并转为 `uint16`，预期总和为 1,789,558,784。每批结束后校验结果。测试环境和计时方法与 Map 基准相同，每批调用五次，预热一轮，交替测量九轮，独立运行五次。表中加速比为两列耗时中位数之比，实际收益受对象布局和筛选比例影响。
+
+## Slice fusion / 切片融合
+
+```sh
+php bin/tpc.php benchmark/container-fusion/slice-workload.php --job 1 --optimize 2 --output ./slice-fusion
+./slice-fusion
+```
+
+Use `.\slice-fusion.exe` on Windows. The input is a Vector of 1,048,576 `uint16` values repeating 0 through 65,535. Input construction is outside the timed region. The staged path saves each intermediate Vector. The fused path uses the same bounds and arithmetic in a single chain.
+
+| Pipeline / 调用链 | Staged / 分阶段 | Fused / 融合 | Speedup / 加速比 |
+| --- | ---: | ---: | ---: |
+| `slice(262144, 524288) → reduce` | 2.3714 ms | 1.0033 ms | 2.36× |
+| `filter → slice(8192, 8192) → reduce` | 2.7181 ms | 0.0768 ms | 35.39× |
+| `filter → slice(516096, 8192) → reduce` | 2.7401 ms | 2.4587 ms | 1.11× |
+
+The first case sums the middle half without copying it. The next two select even numbers and sum pages of equal size. The early page requires inspecting only 32,767 input elements. The last page requires 1,048,575. This difference explains why early termination matters more than removing the intermediate vectors for this workload. Results depend on page position, selectivity and hardware.
+
+On the same Windows x64 machine, each run alternated the order of the two paths, discarded one warm-up pair and measured nine pairs of ten calls per path. The program verifies the sum after every batch (17,179,607,040, 201,318,400 and 469,753,856 per call, respectively). Each time is the median of five independent runs' per-call medians. Speedups are ratios of the two time columns.
+
+Windows 下将输出和运行路径改为 `.\slice-fusion.exe`。输入为 1,048,576 个 `uint16`，取值从 0 到 65,535 循环重复。输入构造不计时。分阶段写法保存每个中间 Vector，融合写法使用相同的切片边界和运算，直接链式调用。
+
+第一组对中间一半元素求和，融合后省去了切片复制。后两组筛选偶数后分别对靠前的一页和最后一页求和。两页大小相同，前者只需检查 32,767 个输入元素，后者需要检查 1,048,575 个。这个例子中，提前停止遍历比省去中间容器带来的收益更大。实际加速比取决于分页位置、命中率和硬件。
+
+在上述 Windows x64 机器上，两种写法交替先后顺序，预热一轮，再测九轮，每批调用十次。每批结束后校验总和，三组单次结果依次为 17,179,607,040、201,318,400 和 469,753,856。每次运行取单次调用耗时的中位数，独立运行五次后再取中位数。加速比为两列耗时之比。
+
+### Runtime pagination / 动态分页参数
+
+The same command also measures `sumDynamicPage()`. It takes both `$offset` and `$length` as `int` parameters. Each row compares a saved filter result and slice with the chained `filter → slice → reduce` in the same binary. The table uses five independent runs and the timing protocol above. The negative row exercises the staged fallback.
+
+| `slice($offset, $length)` | Staged / 分阶段 | Chained / 链式调用 | Speedup / 加速比 |
+| --- | ---: | ---: | ---: |
+| `8192, 8192` | 2.5947 ms | 0.0827 ms | 31.37× |
+| `516096, 8192` | 2.4322 ms | 2.4581 ms | 0.99× |
+| `-8192, 8192` | 3.2960 ms | 3.2574 ms | 1.01× |
+
+The early page stops at input 32,767. The last two rows select the same 8,192 even values and check the same sum of 469,753,856. The positive offset scans almost the entire source. The negative offset needs the total number of matches. Neither showed a meaningful speedup. Compare the two paths within each row, as system load varied between measurements.
+
+同一条命令还会测量 `sumDynamicPage()`。该函数用两个 `int` 参数接收偏移量和长度。在同一个二进制程序中，分别测量显式保存筛选结果和切片的写法，以及直接串联 `filter → slice → reduce` 的写法。按上面的计时方法独立运行五次。负偏移一行走分阶段回退路径。
+
+靠前的一页在检查第 32,767 个输入元素时就能停止。后两行取到相同的 8,192 个偶数，校验总和均为 469,753,856。正偏移几乎需要遍历所有输入，负偏移需要先得到匹配总数，两者都没有明显加速。测量期间系统负载有波动，建议比较同一行的两种写法。
+
+## Indexed lookups / 按下标查询
+
+```sh
+php bin/tpc.php benchmark/container-fusion/lookup-workload.php --job 1 --optimize 2 --output ./lookup-fusion
+./lookup-fusion
+```
+
+On Windows use `.\lookup-fusion.exe`. Both paths filter 1,048,576 `uint16` inputs (0 through 65,535 repeated 16 times) for even values. The `getOrDefault()` case also multiplies each retained value by three and narrows it to `uint16`. Its baseline already fuses `filter → map`. Saving the result in a local Vector forces the baseline to finish the transform before querying it. The chained version can stop at the requested position.
+
+| Pipeline / 调用链 | Staged / 分阶段 | Fused / 融合 | Speedup / 加速比 |
+| --- | ---: | ---: | ---: |
+| `filter → map → getOrDefault(8192, 1)` | 2.4547 ms | 0.0124 ms | 197.96× |
+| `filter → keyExists(8192)` | 2.5630 ms | 0.0172 ms | 149.01× |
+| `filter → map → getOrDefault(524288, 1)` | 2.4668 ms | 0.8657 ms | 2.85× |
+| `filter → keyExists(524288)` | 2.5656 ms | 1.0737 ms | 2.39× |
+
+Position 8,192 requires reading 16,385 inputs and yields `49152` or `true`. Position 524,288 is just past the final match but below the source size. The query has to scan the entire input to return `1` or `false`. Early termination accounts for most of the gain on a hit. The full scan still avoids building the result Vector.
+
+Measurements used the Windows x64 setup above. Construction is outside the timed region. One warm-up pair precedes nine measured pairs of five calls per path, alternating which path runs first. Every batch checks its result. The table reports the median of five independent per-run medians and the ratio of the two time columns.
+
+Windows 下将输出和运行路径改为 `.\lookup-fusion.exe`。两种写法都从 1,048,576 个 `uint16` 中筛选偶数，输入从 0 到 65,535 循环 16 次。`getOrDefault()` 还把每个保留的值乘以三并转换为 `uint16`。它的对照组已经融合 `filter → map`，查询前会将结果保存到局部 Vector。直接串联查询时，找到目标下标即可停止。
+
+下标 8,192 只需检查前 16,385 个输入，结果为 `49152` 或 `true`。下标 524,288 刚好超出筛选结果的范围，但小于源容器长度，必须扫描全部输入才能返回 `1` 或 `false`。靠前命中时，大部分收益来自提前停止。完整扫描也省去了结果 Vector 的构造。
+
+沿用上述 Windows x64 环境，输入构造不计时。预热一轮，再交替先后顺序测量九轮，每种写法每批调用五次并校验结果。每次运行取单次耗时的中位数，独立运行五次再取中位数，加速比为两列耗时之比。
+
+## Eliminating unused maps / 消除未使用的映射
+
+Run this workload with the compiler from `47931ab4` (phase 8) and again with the updated compiler. Use the same source file, PHP-X SDK and optimization level. Keep the two executables separate. The workload is new in phase 9, so supply its path to the older compiler as well.
+
+```sh
+php bin/tpc.php benchmark/container-fusion/map-elision-workload.php --job 1 --optimize 2 --output ./map-elision
+./map-elision
+```
+
+Use `.\map-elision.exe` on Windows. The baseline already fuses the operations and does not allocate a result Vector. Inspect the generated C++ for `query()`. The older version emits three reductions. The new version reads the size for the first query, computes slice bounds for the second and retains only the filter and count for the third.
+
+| Pipeline / 调用链 | Phase 8 / 第八期 | Phase 9 / 第九期 |
+| --- | ---: | ---: |
+| `uint16 → map → count` | 86,150 ns | 80.19 ns |
+| `string → map → slice → count` | 16,237,600 ns | 72.87 ns |
+| `uint16 → filter → map → count` | 7,464,450 ns | 175,456.25 ns |
+
+Each Vector has 262,144 elements. The first query multiplies IDs by ten and narrows to `uint16`. The second compares alternating labels with `'ok'` and alternates the slice offset between 0 and 1. The third selects IDs below 32,768 and maps each match to the string `'kept'`. The checked counts are 262,144, either 262,144 or 262,143, and 131,072, respectively.
+
+The first two queries become O(1) in the input length. At this scale the measured times include call and timing-loop overhead. The third still scans the input but skips the string conversion for every match (42.54× here). Different compilers may already eliminate some redundant arithmetic. These results depend on input size and element type.
+
+Measurements used the Windows x64 machine above. Input creation is outside the timed region. For each case the program doubles the batch size from two calls until it takes at least 5 ms or reaches 1,048,576 calls. It checks every batch and reports the median time per call over nine measured batches. The table shows the median of five process runs per compiler, alternating which executable runs first.
+
+用第八期编译器（`47931ab4`）和新版编译器分别编译同一份基准代码，使用相同的 PHP-X SDK 和优化级别，分别保留两个可执行文件。这份基准在第九期新增，运行旧编译器时也要指定这份源文件的路径。Windows 下将输出和运行路径改为 `.\map-elision.exe`。第八期已经融合了这些操作，不创建结果 Vector。查看 `query()` 的 C++ 代码可以看到，原来的三次累加遍历分别变为直接读取大小、计算切片边界、只筛选并计数。
+
+每个 Vector 有 262,144 个元素。第一组把 ID 乘以十并转为 `uint16`。第二组把交替出现的标签与 `'ok'` 比较，切片偏移量交替取 0 和 1。第三组筛选小于 32,768 的 ID，把每个匹配项映射为字符串 `'kept'`。三组依次校验结果 262,144、262,144 或 262,143、131,072。
+
+前两组相对于输入长度的复杂度降为 O(1)，测得的耗时包含调用和计时循环开销。第三组仍需遍历输入，省去了每个匹配项的字符串转换，本次约加速 42.54 倍。部分 C++ 编译器本身也能消除冗余算术，实际收益与编译器、输入规模和元素类型有关。
+
+沿用上述 Windows x64 环境，输入构造不计时。每组从每批两次调用开始翻倍，直到耗时达到 5 ms 或每批达到 1,048,576 次。程序逐批校验结果，记录九批单次调用耗时的中位数。两个可执行文件交替先后顺序，各独立运行五次，表中报告五次结果的中位数。
+
+## Slicing Map projections / Map 投影切片
+
+Compile `projection-slice-workload.php` once with the phase 9 compiler (`ab1cbe47`, PHP-X `5d84a29`) and again with phase 10 and its matching PHP-X headers. Use the same workload file for both versions, since the earlier checkout does not include it. Keep the resulting executables separate.
+
+```sh
+php bin/tpc.php benchmark/container-fusion/projection-slice-workload.php --job 1 --optimize 2 --output ./projection-slice
+./projection-slice
+```
+
+Use `.\projection-slice.exe` on Windows. Each map has 65,536 `uint16` keys and values. Each query sums 1,024 entries. Phase 9 builds a projection Vector and a slice Vector before reducing. Phase 10 reduces the selected entries directly. The workload computes reference sums from the same Map before timing because hash iteration order can vary. OrderedMap key sums are 1,048,064 and 66,584,064.
+
+| Pipeline / 调用链 | Phase 9 / 第九期 | Phase 10 / 第十期 | Speedup / 加速比 |
+| --- | ---: | ---: | ---: |
+| Map `values → slice(512, 1024) → reduce` | 277.19 µs | 6.74 µs | 41.13× |
+| Map `values → slice(-1024, 1024) → reduce` | 292.49 µs | 237.11 µs | 1.23× |
+| OrderedMap `keys → slice(512, 1024) → reduce` | 994.76 µs | 13.70 µs | 72.61× |
+| OrderedMap `keys → slice(-1024, 1024) → reduce` | 930.99 µs | 15.48 µs | 60.14× |
+
+The hash table has forward iterators. The early page needs only 1,536 entries, while the last page requires walking the entire table. OrderedMap can seek from the closer end and still process the selected keys in ascending order.
+
+On the Windows x64 setup above, construction and reference sums are outside the timed region. Each case checks its total after each batch of ten calls, discards one warm-up batch and reports the median per-call time across nine measured batches. The table uses the median of five independent runs per version, alternating which executable runs first. Speedups are ratios of column medians. Timings varied substantially between runs, especially the phase 9 OrderedMap early page (500–1,933 µs). Treat these numbers as local measurements.
+
+使用第九期编译器（`ab1cbe47`、PHP-X `5d84a29`）和第十期编译器及其配套的 PHP-X 头文件分别编译同一份 `projection-slice-workload.php`，保留两个可执行文件。第九期仓库没有这份新基准，运行时请指定同一份源文件。Windows 下输出和运行路径使用 `.\projection-slice.exe`。
+
+两个容器各有 65,536 个 `uint16` 键值对，每次取 1,024 项求和。第九期先构造完整投影和切片两个 Vector，再累加。第十期直接累加选中的条目。普通 Map 遍历顺序可能变化，程序在计时前从同一张表提取值并计算校验和。OrderedMap 的两页键之和依次为 1,048,064 和 66,584,064。
+
+普通 Map 只能向前遍历。靠前的一页只需经过 1,536 项，最后一页仍要经过整张表。OrderedMap 可以从较近的一端定位，再按键升序处理选中的元素。
+
+沿用上述 Windows x64 环境，构造容器和计算校验和不计时。每批调用十次并校验结果，预热一批后测量九批，取每次调用耗时的中位数。两个版本交替先后顺序，各独立运行五次，再对结果取中位数。加速比为两列中位数之比。不同轮次的耗时波动较大，尤其是第九期 OrderedMap 靠前的一页（500–1,933 µs），表中数字仅代表本机测量结果。

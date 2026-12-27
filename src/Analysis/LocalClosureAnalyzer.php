@@ -20,7 +20,7 @@ use PhpParser\Node\Stmt;
  */
 final class LocalClosureAnalyzer
 {
-    /** @var array<string, array{assignment: Expr\Assign, closure: Expr\Closure|Expr\ArrowFunction, calls: int}> */
+    /** @var array<string, array{assignment: Expr\Assign, closure: Expr\Closure|Expr\ArrowFunction|Expr\FuncCall|Expr\StaticCall, calls: int}> */
     private array $candidates = [];
 
     /** @var array<string, true> */
@@ -29,8 +29,19 @@ final class LocalClosureAnalyzer
     /** @var array<string, true> */
     private array $defined = [];
 
+    /** @var array<string, Stmt> Block containing a loop-local lambda declaration. */
+    private array $loopOwners = [];
+    private array $activeBodies = [];
+
     /** @var list<string> */
     private array $nameReaders = [];
+
+    /** The sole capture is the assignment target. scanNode verifies all uses. */
+    public static function capturesSelf(Expr $value, string $name): bool
+    {
+        return $value instanceof Expr\Closure && count($value->uses) === 1
+            && $value->uses[0]->byRef && $value->uses[0]->var->name === $name;
+    }
 
     /** @param array<string, string> $functionAliases Lowercase import alias => function name. */
     public function __construct(private array $functionAliases = [])
@@ -41,7 +52,7 @@ final class LocalClosureAnalyzer
      * @param list<Stmt> $statements
      * @param list<string> $excludedNames
      * @param list<string> $nameReaders
-     * @return array<string, array{assignment: Expr\Assign, closure: Expr\Closure|Expr\ArrowFunction, calls: int}>
+     * @return array<string, array{assignment: Expr\Assign, closure: Expr\Closure|Expr\ArrowFunction|Expr\FuncCall|Expr\StaticCall, calls: int}>
      */
     public function analyze(
         array $statements,
@@ -51,39 +62,13 @@ final class LocalClosureAnalyzer
         $this->candidates = [];
         $this->invalid = [];
         $this->defined = [];
+        $this->loopOwners = [];
+        $this->activeBodies = [];
         $this->nameReaders = array_map('strtolower', $nameReaders);
         $excluded = array_fill_keys($excludedNames, true);
 
         $duplicateNames = [];
-        foreach ($statements as $statement) {
-            if (!$statement instanceof Stmt\Expression
-                || !$statement->expr instanceof Expr\Assign
-                || !$statement->expr->var instanceof Expr\Variable
-                || !is_string($statement->expr->var->name)
-                || (!$statement->expr->expr instanceof Expr\Closure
-                    && !$statement->expr->expr instanceof Expr\ArrowFunction)
-            ) {
-                continue;
-            }
-
-            $name = $statement->expr->var->name;
-            if (isset($excluded[$name])) {
-                continue;
-            }
-            if (isset($this->candidates[$name])) {
-                $duplicateNames[$name] = true;
-                continue;
-            }
-            if (!$this->isSupportedClosure($statement->expr->expr)) {
-                continue;
-            }
-            $this->candidates[$name] = [
-                'assignment' => $statement->expr,
-                'closure' => $statement->expr->expr,
-                'calls' => 0,
-            ];
-        }
-
+        $this->collectCandidates($statements, $excluded, $duplicateNames);
         foreach ($duplicateNames as $name => $_) {
             unset($this->candidates[$name]);
         }
@@ -103,6 +88,62 @@ final class LocalClosureAnalyzer
         return $this->candidates;
     }
 
+    private function collectCandidates(array $statements, array $excluded, array &$duplicateNames, ?Stmt $owner = null): void
+    {
+        foreach ($statements as $statement) {
+            if ($statement instanceof Stmt\For_ || $statement instanceof Stmt\While_
+                || $statement instanceof Stmt\Do_ || $statement instanceof Stmt\Foreach_) {
+                $this->collectCandidates($statement->stmts, $excluded, $duplicateNames, $statement);
+                continue;
+            }
+            if (!$statement instanceof Stmt\Expression
+                || !$statement->expr instanceof Expr\Assign
+                || !$statement->expr->var instanceof Expr\Variable
+                || !is_string($statement->expr->var->name)
+            ) {
+                continue;
+            }
+
+            $name = $statement->expr->var->name;
+            $value = $statement->expr->expr;
+            if ($owner !== null && !$value instanceof Expr\CallLike && !$value instanceof Expr\ArrowFunction
+                && (!$value instanceof Expr\Closure || ($value->uses !== [] && !self::capturesSelf($value, $name)))) {
+                // Captured objects could otherwise be released at the loop
+                // boundary instead of the PHP variable's next assignment.
+                continue;
+            }
+            if (isset($excluded[$name])) {
+                continue;
+            }
+            if (isset($this->candidates[$name])) {
+                $duplicateNames[$name] = true;
+                continue;
+            }
+            if ($value instanceof Expr\StaticCall) {
+                // Resolve the class and literal target at code generation.
+                if (!$value->class instanceof Node\Name || !$value->name instanceof Node\Identifier
+                    || strtolower($value->name->toString()) !== 'fromcallable') {
+                    continue;
+                }
+            } elseif ($value instanceof Expr\FuncCall) {
+                if (!$value->name instanceof Node\Name || !$value->isFirstClassCallable()) {
+                    continue;
+                }
+            } elseif ((!$value instanceof Expr\Closure && !$value instanceof Expr\ArrowFunction)
+                || !$this->isSupportedClosure($value)) {
+                continue;
+            }
+            if ($owner !== null) {
+                $this->loopOwners[$name] = $owner;
+            }
+            $this->candidates[$name] = [
+                'assignment' => $statement->expr,
+                'closure' => $statement->expr->expr,
+                'calls' => 0,
+            ];
+        }
+    }
+
     private function isSupportedClosure(Expr\Closure|Expr\ArrowFunction $closure): bool
     {
         if ($closure->byRef) {
@@ -119,6 +160,11 @@ final class LocalClosureAnalyzer
             }
         }
         $body = $closure instanceof Expr\ArrowFunction ? $closure->expr : $closure->stmts;
+        // A returned arrow is still a real Zend closure. Only its enclosing
+        // factory is local, with no captured state or reference parameters.
+        if ($closure instanceof Expr\ArrowFunction && $body instanceof Expr\ArrowFunction) {
+            return !$this->containsUnsupportedClosureNode($body->expr, false);
+        }
         return !$this->containsUnsupportedClosureNode($body, false);
     }
 
@@ -178,28 +224,47 @@ final class LocalClosureAnalyzer
                 return;
             }
 
-            if ($functionDepth === 0 && $node instanceof Expr\FuncCall && $node->name instanceof Node\Name) {
+            if ($node instanceof Expr\FuncCall && $node->name instanceof Node\Name) {
                 $name = strtolower($node->name->toString());
                 if ($node->name->isUnqualified() && isset($this->functionAliases[$name])) {
                     $name = strtolower(ltrim($this->functionAliases[$name], '\\'));
                 }
                 if (in_array($name, $this->nameReaders, true)) {
-                    if ($name === 'compact') {
+                    if ($functionDepth !== 0) {
+                        foreach ($this->candidates as $variable => $candidate) {
+                            if (isset($this->activeBodies[spl_object_id($candidate['closure'])])
+                                && self::capturesSelf($candidate['closure'], $variable)) {
+                                $this->invalid[$variable] = true;
+                            }
+                        }
+                    } elseif ($name === 'compact') {
                         $this->scanCompact($node);
                     } else {
                         $this->invalidateAll();
                     }
-                    return;
+                    if ($functionDepth === 0) {
+                        return;
+                    }
                 }
             }
 
-            if ($node instanceof Expr\Variable && is_string($node->name)) {
+            if ($node instanceof Expr\Variable) {
+                if (!is_string($node->name)) {
+                    $this->invalidateAll();
+                    return;
+                }
                 $this->classifyVariableUse($node->name, $parent, $parentField, $functionDepth);
             }
 
             $childFunctionDepth = $functionDepth + ($node instanceof FunctionLike ? 1 : 0);
             foreach ($node->getSubNodeNames() as $field) {
+                if ($field === 'stmts') {
+                    $this->activeBodies[spl_object_id($node)] = true;
+                }
                 $this->scanNode($node->{$field}, $node, $field, $childFunctionDepth);
+                if ($field === 'stmts') {
+                    unset($this->activeBodies[spl_object_id($node)]);
+                }
             }
         }
     }
@@ -246,27 +311,37 @@ final class LocalClosureAnalyzer
             return;
         }
 
-        if ($functionDepth !== 0
+        $target = $candidate['closure'];
+        $self = $functionDepth === 1 && self::capturesSelf($target, $name);
+        if ($self && $parent === $target->uses[0]) {
+            return;
+        }
+        $selfCall = $self && isset($this->activeBodies[spl_object_id($target)]);
+        if ((isset($this->loopOwners[$name]) && !isset($this->activeBodies[spl_object_id($this->loopOwners[$name])]))
+            || ($functionDepth !== 0 && !$selfCall)
             || !$parent instanceof Expr\FuncCall
             || $parentField !== 'name'
             || $parent->isFirstClassCallable()
             || !isset($this->defined[$name])
-            || !$this->isSupportedDirectCall($parent, count($candidate['closure']->params))
+            || !$this->isSupportedDirectCall($parent, $candidate['closure'])
         ) {
             $this->invalid[$name] = true;
             return;
         }
 
-        $this->candidates[$name]['calls']++;
+        if ($functionDepth === 0) {
+            $this->candidates[$name]['calls']++;
+        }
     }
 
-    private function isSupportedDirectCall(Expr\FuncCall $call, int $parameterCount): bool
+    private function isSupportedDirectCall(Expr\FuncCall $call, Expr $target): bool
     {
-        if (count($call->args) !== $parameterCount) {
+        // A named target's signature is available only after name resolution.
+        if (!$target instanceof Expr\CallLike && count($call->args) !== count($target->params)) {
             return false;
         }
         foreach ($call->args as $argument) {
-            if (!$argument instanceof Node\Arg || $argument->unpack || $argument->name !== null) {
+            if (!$argument instanceof Node\Arg || $argument->byRef || $argument->unpack || $argument->name !== null) {
                 return false;
             }
         }

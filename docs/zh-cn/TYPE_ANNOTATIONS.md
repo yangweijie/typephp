@@ -38,20 +38,30 @@ function main(): void
 }
 ```
 
-如果 `foo()` 声明返回 `std::vector<int>`，用 `$a = foo();` 即可保留该次调用返回的 Box。`$v = foo()->toStdVector(Type::Int);` 也保留该次调用返回的 Box，已知返回类型时可以省略恢复方法。`$copy = std::vector<int>(foo());` 则[复制构造](STD_CONTAINER_INITIALIZATION.md)独立向量。若 `foo()` 每次都创建新容器，多次调用得到的容器彼此独立。要复制已经接收的向量，直接使用 `$copy = std::vector<int>($a);`。
+如果 `foo()` 声明返回 `std::vector<int>`，用 `$a = foo();` 即可保留该次调用返回的 Box。`$v = foo()->toStdVector<int>();` 也保留该次调用返回的 Box，已知返回类型时可以省略恢复方法。`$copy = std::vector<int>(foo());` 则[复制构造](STD_CONTAINER_INITIALIZATION.md)独立向量。若 `foo()` 每次都创建新容器，多次调用得到的容器彼此独立。要复制已经接收的向量，直接使用 `$copy = std::vector<int>($a);`。
 
 普通 Std 容器参数不能使用 `&`、默认值、可变参数或属性提升。声明容器返回类型的函数供 AOT 直接调用，每条正常路径都必须返回类型完全匹配的值。接收 C++ 容器时，在函数顶层用一条独立赋值创建新局部变量。参数绑定和返回值接收都会检查 Box 的类型并恢复 C++ 容器引用。
 
 定长数组与向量不能留空洞，清除元素会重置其值。向量的 `$v[count($v)] = $x` 会越界，追加请用 `$v[] = $x`。
 
-包含 Native Object 的 [Native Container](GLOSSARY.md) 直接通过 C++ 引用传参，由函数局部变量或 Native Class 的请求级静态属性持有 GC 根。禁止通过 Box、Zend Array、动态调用或返回值转移该容器。静态属性的清理见 [Native Class](NATIVE_CLASS_OBJECT.md)。
+[原生枚举](NATIVE_ENUM.md)可以作为 Vector、Array、Map 和 OrderedMap 的值类型。此时容器仅在 AOT 代码内使用，不能装箱或传入 ZendVM。枚举元素按值保存，不需要 GC 根。
+
+包含 Native Object 的 [Native Container](GLOSSARY.md) 直接通过 C++ 引用传参，局部变量和 Native Class 静态属性登记 GC 根，实例容器由所属对象追踪。禁止通过 Box、Zend Array、动态调用或返回值转移该容器。静态属性的清理见 [Native Class](NATIVE_CLASS_OBJECT.md)。
+
+### 普通局部赋值与已有目标
+
+`$a = $v;` 中，如果 `$v` 是普通 Vector 局部变量，`$a` 是首次赋值的普通变量，结果是 PHP 数组。如果 `$a` 已经独立持有相同类型的容器，则复制内容，保留目标的 Box。这两种操作都不同于接收带泛型返回类型的调用结果。对照表见[泛型总览](GENERICS.md)。
+
+### 属性的持有方式
+
+Zend Class 的普通 Std 容器属性持有 Box。要在多次读写期间保留同一个向量，可先写 `$items = $obj->items->toStdVector<int>();`。Native Class 直接持有 C++ 容器字段，允许操作元素，禁止替换整个容器。Native Class 的静态字段在请求结束时清理。
 
 ## 已有值与动态边界
 
 [强类型 PHP 数组](TYPED_ARRAYS.md)保留写时复制。相同契约可按引用传递。局部变量赋值传递契约，普通 PHP 数组或整个动态属性的值需要显式校验。`std::list<int>($raw)` 与 `std::dict<string, int>($raw)` 可直接用作匹配的按值实参或返回值。
 
-数组中已有的 Box 可用 `$items = $boxes['items']->toStdVector(Type::Int);` 取出。该局部变量持有原 Box。六个[转换关键词方法](COMPILE_TIME_FUNCTIONS.md#std-容器转换关键词方法)都保留原有参数写法。
+数组中已有的 Box 可用 `$items = $boxes['items']->toStdVector<int>();` 取出。该局部变量持有原 Box。六个[转换关键词方法](COMPILE_TIME_FUNCTIONS.md#std-容器转换关键词方法)统一使用泛型，括号内不传参数。
 
 ## 元数据
 
-声明缓存及库 stub 保存容器种类、键值类型、解析后的类名和完整维度。声明变更会使相关调用方的缓存失效。库 stub 使用兼容 PHP 的内部元数据，供 TypePHP 重新导入。直接交给 ZendVM 或 OPcache 的文件仍须使用 PHP 语法。回调参数另见[泛型回调签名](STD_FUNC_DESIGN.md)。
+声明缓存及库 stub 保存容器种类、键值类型、解析后的类名和完整维度。声明变更会使相关调用方的缓存失效。库 stub 使用兼容 PHP 的内部元数据，供 TypePHP 重新导入。直接交给 ZendVM 或 OPcache 的文件仍须使用 PHP 语法。回调参数另见[强类型函数与闭包](STD_FUNC_DESIGN.md)。

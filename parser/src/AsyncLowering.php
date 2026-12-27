@@ -9,17 +9,20 @@ use PhpParser\Node\Expr;
 use PhpParser\Node\Name\FullyQualified;
 use PhpParser\NodeVisitorAbstract;
 use TypePhp\Syntax\Node\Async_;
+use TypePhp\Syntax\Node\AsyncBlock;
 use TypePhp\Syntax\Node\Await_;
 
 final class AsyncLowering extends NodeVisitorAbstract
 {
-    private const PROMISE = 'TypePhp\\Async\\Promise';
+    public const BLOCK = 'typephpAsyncBlock';
+
+    private const PROMISE = 'Std\\Promise';
 
     private const FACTORIES = [
-        'chan' => 'TypePhp\\Async\\Channel',
-        'latch' => 'TypePhp\\Async\\Latch',
-        'socket' => 'TypePhp\\Async\\Socket',
-        'router' => 'TypePhp\\Async\\Router',
+        'chan' => 'Std\\Channel',
+        'latch' => 'Std\\Latch',
+        'socket' => 'Std\\Socket',
+        'router' => 'Std\\Router',
     ];
 
     /** @var array<string, true> */
@@ -29,6 +32,25 @@ final class AsyncLowering extends NodeVisitorAbstract
     public function factories(): array
     {
         return array_keys($this->factories);
+    }
+
+    public function enterNode(Node $node): ?Node
+    {
+        // Only a statement or its direct assignment chain can launch a task.
+        // Check before lowering erases the distinction from ordinary calls.
+        if ($node instanceof Node\Stmt\Expression) {
+            $source = $node->expr;
+            while ($source instanceof Expr\Assign) {
+                $source = $source->expr;
+            }
+            if ($source instanceof Async_ || $source instanceof AsyncBlock) {
+                $source->setAttribute('typephpAsyncStatement', true);
+            }
+        } elseif (($node instanceof Async_ || $node instanceof AsyncBlock)
+            && !$node->getAttribute('typephpAsyncStatement')) {
+            throw new Error('async must stand alone or be assigned directly to a variable', $node->getAttributes());
+        }
+        return null;
     }
 
     public function leaveNode(Node $node): Expr\StaticCall|array|null
@@ -48,6 +70,11 @@ final class AsyncLowering extends NodeVisitorAbstract
         }
         if ($node instanceof Async_) {
             return $this->lowerCall($node);
+        }
+        if ($node instanceof AsyncBlock) {
+            $task = new Expr\Closure(['stmts' => $node->stmts], $node->getAttributes());
+            $task->setAttribute(self::BLOCK, true);
+            return $this->start($task, [], $node->getAttributes());
         }
         if ($node instanceof Await_) {
             $statements = [];
@@ -97,6 +124,12 @@ final class AsyncLowering extends NodeVisitorAbstract
 
         $attributes = $node->getAttributes();
         $task = new Expr\ArrowFunction(['static' => true, 'params' => $params, 'expr' => $call], $attributes);
+        return $this->start($task, $operands, $attributes);
+    }
+
+    /** @param list<Node\ArrayItem> $operands */
+    private function start(Expr\ArrowFunction|Expr\Closure $task, array $operands, array $attributes): Expr\StaticCall
+    {
         $start = new Expr\StaticCall(new FullyQualified(self::PROMISE), 'start', [
             new Arg($task), new Arg(new Expr\Array_($operands, $attributes)),
         ], $attributes);

@@ -2,7 +2,12 @@
 
 <div align="center">
 
-# TypePHP
+<h1>
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="typephp-logo.svg#dark">
+    <img src="typephp-logo.svg" width="300" alt="TypePHP">
+  </picture>
+</h1>
 
 **PHP 原生 AOT 编译器**
 
@@ -72,12 +77,16 @@ AST，待全部项目符号就绪后再在 convert 阶段解析。这一两阶�
   （`int64_t`、`double`、`bool`），数值代码可获得数量级的性能提升。
 - **高精度数值** —— `bigInt`（GMP）、`decimal`（libmpdec）、`bigFloat`（MPFR），
   提供强类型运算符和方法 API。
-- **强类型容器** —— `std::array`、`std::vector`、`std::map`、`std::orderedMap`，
-  元素类型在编译期确定；最高比 PHP 数组快 **10 倍**，性能与 C++ `std::vector` 相当。
+- **[内置泛型](#3-泛型容器与回调)** —— 用 `std::map<string, int>` 声明键值类型，
+  用 `std::func<(string): int>` 声明回调签名，编译器会检查类型是否匹配。
+- **[异步编程](#4-用-async-和-await-并发执行任务)** —— 用 `async` 启动函数调用或代码块，用 `await` 等待一个或多个任务。
+  TypePHP 自动管理 Swoole 协程和事件循环。
+- **[多线程](#5-多线程)** —— 用 `std::thread()` 在独立的工作线程中执行闭包，等待任务结束并取回结果。
+- **[原生类和函数](#6-原生类和函数)** —— 用 `#[Native]` 声明原生类或独立函数，用强类型容器传递原生对象。
 - **通用方法（Universal Methods）** —— 在原生类型上直接调用方法
   （`$s->upper()`、`$arr->contains()`、`$big->mul(2)`）；静态类型已知时在编译期
   直接解析调用。
-- **混合 C++ / PHP 编程** —— 在性能关键内核中直接调用 C++ 函数（反之亦然）。
+- **[C++ 混合编程](#8-c-混合编程)** —— 在 `.stub.php` 中声明接口，在 `.cpp` 中实现函数和类方法。
 - **编译期函数与关键词** —— `std::any()`、`std::object()`、`std::ref()`、
   `std::expected()`、`std::unexpected()`，以及 `toObject()`、`toInt()`、
   `toString()`、`toArray()` 等。
@@ -188,6 +197,20 @@ php bin/tpc.php --help
 可以使用 `PHPX_HOME` 指向独立的 PHPX 源码或安装目录。`PHP_HOME` 可以指向 PHP
 embed 安装前缀；在类 Unix 系统中，该目录应包含 `bin/php-config`、PHP 头文件和
 `lib/libphp.so`。
+
+### 使用 tpi 安装器
+
+Linux 与 macOS 可使用随 Release 分发的 `tpi`（如 `tpi-linux-x64`、`tpi-darwin-arm64`）
+从源码一键安装 PHP、常用扩展、Swoole、PHPX、`phpy` 与 `tpc`：
+
+```bash
+curl -fL https://github.com/swoole/typephp/releases/latest/download/tpi-linux-x64 -o tpi
+chmod +x tpi
+./tpi --dry-run
+./tpi
+```
+
+完整参数、TUI 按键、环境变量与配置说明见 [tpi 安装器使用教程](docs/zh-cn/TPI_INSTALLER.md)。
 
 ### PHP 运行时选择
 
@@ -406,8 +429,7 @@ TypePHP 会在适合 AOT 编译的范围内保持 PHP 语法和运行行为，�
   `std::any()` 则只擦除单个表达式的静态类型；
 - 静态可确定的调用和属性会直接编译，受支持的动态操作则通过 PHPX/Zend runtime
   fallback 执行；
-- `.stub.php` 用于声明 C++ 或外部库 API，函数体必须为空，stub 文件禁止声明
-  `#[Native]` 类；
+- `.stub.php` 可以声明函数、普通类和 `#[Native]` 类。函数和方法体留空，由 C++ 或外部库提供实现。
 - 部分高度动态的引用、声明、闭包和反射模式仍明确不支持。
 
 兼容性边界属于公共契约，同时有正向和负向测试保护。请以
@@ -523,37 +545,162 @@ function main(): void
 
 详见[高精度类型](docs/zh-cn/HIGH_PRECISION_TYPES.md)和[原生类型](docs/zh-cn/NATIVE_TYPES.md)。
 
-### 3. 强类型容器
+### 3. 泛型容器与回调
+
+下面的函数接收一个字符串向量和一个回调，返回每个单词的长度。
+`std::func<(string): int>` 表示回调接收一个字符串并返回整数。
 
 ```php
 <?php
 
+function wordLengths(
+    std::vector<string> $words,
+    std::func<(string): int> $measure
+): std::map<string, int> {
+    $lengths = std::map<string, int>();
+    foreach ($words as $word) {
+        $lengths[$word] = $measure($word);
+    }
+    return $lengths;
+}
+
 function main(): void
 {
-    $vector = std::vector<int>();
-
-    $vector[] = 1;
-    $vector[] = 2;
-    $vector[] = 3;
-
-    $sum = 0;
-    foreach ($vector as $value) {
-        $sum += $value;
-    }
-
-    echo $sum . "\n";       // 6
-    echo $vector[1] . "\n"; // 2
-
-    // 固定 key/value 类型的映射
-    $map = std::orderedMap<string, int>();
-    $map["a"] = 1;
-    $map["b"] = 2;
+    $words = std::vector<string>(['hello', 'TypePHP']);
+    $lengths = wordLengths($words, fn(string $s): int => strlen($s));
+    echo $lengths['hello'], ' ', $lengths['TypePHP'], "\n"; // 5 7
 }
 ```
 
-详见 [Std 容器](docs/zh-cn/STD_CONTAINERS.md)。
+六种容器都需要显式类型实参，名称与 `<` 之间不能有空格。创建容器、声明参数、
+属性和返回值时使用相同的泛型写法。
 
-### 4. 通用方法
+- `std::array<int, [3, 4]>` 表示 3 行 4 列的定长数组，`std::vector<int>` 可变长。
+- `std::map<string, int>` 按键查找，`std::orderedMap<string, int>` 按键排序遍历。
+- `std::list<int>` 和 `std::dict<string, int>` 使用 PHP 数组，按值传参时保留写时复制语义。
+
+### 4. 用 async 和 await 并发执行任务
+
+异步程序仅支持使用 Embed SAPI 的 `bin` 模式。目标运行环境需要加载 **Swoole 6.3.0 或更高版本**。
+TypePHP 在协程中运行 `main()`，自动启动事件循环。
+
+```php
+<?php
+
+function lookup(int $id): string
+{
+    usleep(1000); // 模拟等待 I/O
+    return 'user-' . $id;
+}
+
+function main(): void
+{
+    $first = async lookup(1);
+    $id = 2;
+    $second = async {
+        return strtoupper(lookup($id));
+    };
+
+    await $first, $second;
+    echo $first, ' ', $second, "\n"; // user-1 USER-2
+}
+```
+
+`async` 启动任务并返回 `Std\Promise`。代码块按值捕获外部变量 `$id`。
+`await` 只接受简单变量，等待后会把这些变量中的 Promise 替换为各自的结果。
+请在任务内部捕获可恢复的异常，未捕获的任务异常会终止进程。
+
+任务之间可以用 `std::chan()` 传递数据，或用 `std::latch()` 按键收集结果。
+网络服务可使用 `std::socket()` 和 `std::router()`，详见[异步程序](docs/zh-cn/ASYNC.md)。
+
+泛型和异步示例都使用 TypePHP 的 AOT 语法。任选一个示例保存为 `example.php`，
+在仓库根目录执行 `php bin/tpc.php example.php -r` 即可编译运行。
+
+### 5. 多线程
+
+`std::thread()` 启动一个工作线程，在独立的 PHP 请求中执行一次闭包。
+下面先启动两个任务，再逐个等待。两个平方可以并行计算，主线程负责求和。
+
+```php
+<?php
+function main(): void
+{
+    $threads = [];
+    foreach ([3, 4] as $n) {
+        $threads[] = std::thread(static fn(int $x) => $x * $x, $n);
+    }
+
+    $sum = 0;
+    foreach ($threads as $thread) {
+        if (!$thread->join() || $thread->getExitStatus() !== 0) {
+            throw new RuntimeException('Worker failed');
+        }
+        $sum += $thread->getResult();
+    }
+    echo $sum, "\n"; // 25
+}
+```
+
+- 第一个参数直接写 `fn` 或 `function`，后面的参数按位置传入。`join()` 等待线程结束，`getResult()` 读取闭包的返回值。
+- 普通参数和捕获值按值复制，禁止 `use (&$x)`。共享计数用 `Std\Thread\Atomic`，传递消息用 `Std\Thread\Queue`。
+- 使用 Embed SAPI 的 `bin` 模式。目标 PHP SDK 和 PHPX 需要启用 ZTS，目标环境需要加载开启
+  `--enable-swoole-thread` 的 Swoole 6.3.x（最低 6.3.2）。
+
+保存为 `workers.php`，在仓库根目录执行 `php bin/tpc.php workers.php --job 1 --run`。
+`--job 1` 控制编译并发度，程序运行时仍会创建两个工作线程。详见[多线程设计](docs/zh-cn/STD_THREAD_DESIGN.md)。
+
+### 6. 原生类和函数
+
+给类加上 `#[Native]`，编译器会生成对应的 C++ 类，实例方法和静态方法随类一起编译。
+独立函数也可以标注 `#[Native]`，调用目标在编译期确定。入口 `main()` 必须保留为普通函数，用于初始化 Zend 执行栈。
+
+```php
+<?php
+#[Native]
+class Counter
+{
+    public int $value = 0;
+
+    public static function create(int $start): Counter
+    {
+        $counter = new Counter();
+        $counter->value = $start;
+        return $counter;
+    }
+
+    public function add(int $step): int
+    {
+        $this->value += $step;
+        return $this->value;
+    }
+}
+
+#[Native]
+function snapshot(std::map<string, Counter> $items): std::map<string, Counter>
+{
+    return $items;
+}
+
+function main(): void
+{
+    $items = std::map<string, Counter>();
+    $items['visits'] = Counter::create(40);
+    $copy = snapshot($items);
+    $copy['visits']->add(2);
+    $copy->clear();
+    echo $items['visits']->value, "\n"; // 42
+}
+```
+
+保存为 `counter.php`，运行 `php bin/tpc.php counter.php --job 1 --run`。
+`snapshot()` 通过 C++ 引用接收容器，按值返回一份独立的容器。两份容器指向同一个
+`Counter`，因此通过副本加 2 会改变原对象，清空副本则不会删除原容器里的记录。
+
+原生函数、实例方法和静态方法都可以接收或返回原生对象及其强类型容器。
+传递容器时保持完整的泛型类型一致。原生对象及其容器不能转成 `var`、存入全局变量或传给动态调用。
+详见[原生类](docs/zh-cn/NATIVE_CLASS_OBJECT.md)和[泛型容器](docs/zh-cn/GENERICS.md)。
+
+### 7. 通用方法
 
 ```php
 <?php
@@ -577,40 +724,70 @@ function main(): void
 原生类型上的方法调用在编译期被解析为直接的 C/C++ 函数调用——没有虚表查找、
 没有反射、没有运行时派发。详见[通用方法](docs/zh-cn/UNIVERSAL_METHODS.md)。
 
-### 5. 混合 C++ / PHP
+### 8. C++ 混合编程
 
-用 C++ 编写性能关键内核，并在 PHP 中调用：
+在仓库根目录新建 `mixed/`，把下面三个文件放在一起。编译整个目录时，tpc 会读取声明、生成头文件，并把 C++ 实现链接到程序中。
 
-```cpp
-// math.cpp
-#include <phpx.h>
-
-using namespace php;
-
-Int php_fast_sum(Int a, Int b) {
-    return a + b;
-}
-```
+**1. 在 `mixed/api.stub.php` 声明接口。** 函数和方法体留空。`CxxInclude` 引入头文件，
+`CxxType` 让 `Label` 持有一个只能在 C++ 中直接访问的 `std::string`。
 
 ```php
 <?php
-// math.stub.php —— 声明 C++ 函数签名
+#[Native]
 function fast_sum(int $a, int $b): int {}
+
+#[Native]
+#[CxxInclude(["<string>"])]
+class Label
+{
+    #[CxxType("std::string")]
+    private $text = "TypePHP";
+
+    public function length(): int {}
+}
 ```
+
+**2. 在 `mixed/api.cpp` 实现接口。** 全局函数 `fast_sum` 对应 `php_fast_sum`，
+PHP 的 `int` 对应 `php::Int`。包含 tpc 生成的 `php_label.h`，按头文件声明定义构造函数和成员方法。
+
+```cpp
+#include <phpx.h>
+#include <php_label.h>
+
+php::Int php_fast_sum(php::Int a, php::Int b)
+{
+    return a + b;
+}
+
+php_label::php_label() = default;
+
+php::Int php_label::length()
+{
+    return static_cast<php::Int>(text.size());
+}
+```
+
+**3. 在 `mixed/main.php` 调用接口。** PHP 端使用声明中的名称，`length()` 返回字符串的字节数。
 
 ```php
 <?php
 function main(): void
 {
-    echo fast_sum(3, 4) . "\n";  // 7
+    $label = new Label();
+    echo fast_sum(3, 4), "\n"; // 7
+    echo $label->length(), "\n"; // 7
 }
 ```
 
-需要将 `math.cpp`、`math.stub.php` 和调用它的 PHP 源码加入同一个项目配置。
-C++ 符号的 `php_` 前缀属于 TypePHP callable ABI；stub 函数只提供类型元数据，
-不能包含实际实现。
+```bash
+php bin/tpc.php mixed --output mixed-app --job 1 --run
+```
 
-详见[混合 C++/PHP](docs/zh-cn/MIXED_CPP_PHP.md)。
+如果只需要普通的强类型属性，可以在 stub 里写 `#[Native]` 类，使用 `public int $value = 0;`
+这样的属性，由 C++ 实现方法。需要持有 C++ 字段时使用 `#[CxxType]`，需要继承一个 C++ 基类时使用
+`#[CxxExtends]`。这两种声明都会启用 C++ Native Class 模型，类隐式为 `final`。
+
+详见[混合 C++/PHP](docs/zh-cn/MIXED_CPP_PHP.md)和[C++ 原生类](docs/zh-cn/CXX_NATIVE_CLASS.md)。
 
 ## 基准测试
 
@@ -788,6 +965,7 @@ GitHub Actions 会在 PHP 8.4 和 8.5 上分别运行 PHPUnit 与自举 PHPT。�
 
 - [TypePHP 术语表](docs/zh-cn/GLOSSARY.md) —— 类、对象、容器与运行时
 - [快速入门](docs/zh-cn/QUICKSTART.md) —— 最小编译流程
+- [tpi 安装器使用教程](docs/zh-cn/TPI_INSTALLER.md) —— 安装 PHP、PHPX、Swoole、phpy 与 `tpc`
 - [内嵌 PHP 依赖](docs/zh-cn/EMBEDDED_FILES.md) —— 将 Composer vendor 和运行时资源打包进可执行文件
 - [变更记录](CHANGELOG.md) —— 破坏性变更与 1.0 前升级说明
 - [编译模式](docs/zh-cn/COMPILATION_MODES.md) —— `bin`、`ext`、`lib`
@@ -795,6 +973,11 @@ GitHub Actions 会在 PHP 8.4 和 8.5 上分别运行 PHPUnit 与自举 PHPT。�
 - [不兼容 PHP 特性清单](docs/zh-cn/INCOMPATIBLE_PHP_FEATURES.md) —— 当前限制
 - [原生类型](docs/zh-cn/NATIVE_TYPES.md) —— 原生标量类型
 - [高精度类型](docs/zh-cn/HIGH_PRECISION_TYPES.md) —— BigInt / Decimal / BigFloat
+- [内置泛型](docs/zh-cn/GENERICS.md) —— 容器、参数、属性、返回值与回调签名
+- [异步程序](docs/zh-cn/ASYNC.md) —— 任务等待、通道、倒计数同步器、套接字与 HTTP 路由
+- [多线程](docs/zh-cn/STD_THREAD_DESIGN.md) —— 线程入口、数据传递和同步
+- [原生类](docs/zh-cn/NATIVE_CLASS_OBJECT.md) —— 强类型对象与容器
+- [C++ 原生类](docs/zh-cn/CXX_NATIVE_CLASS.md) —— C++ 字段、构造函数和继承
 - [Std 容器](docs/zh-cn/STD_CONTAINERS.md) —— 强类型容器
 - [通用方法](docs/zh-cn/UNIVERSAL_METHODS.md) —— 编译期方法解析
 - [编译期函数](docs/zh-cn/COMPILE_TIME_FUNCTIONS.md) —— `std::any()`、`std::ref()`、`std::expected()` 等

@@ -5,7 +5,7 @@
 ## 全局函数名
 
 TypePHP 不再为编译器指令保留任何全局函数名。编译期 API 最终只占用两个全局类符号：
-`Type::*` 用于转换关键词方法和扩展方法元数据中的类型表示，`std::*` 承载 TypePHP 内置函数。
+`Type::*` 仅用于编译期注解，例如 `#[MethodsFor(Type::Int)]`。`std::*` 承载 TypePHP 内置函数。
 对象类型断言使用 `std::object()` 或等价的 `toObject()` 关键词方法。
 
 遵循 PHP 规则，`std` / `Type` 类名以及 `std` 方法名不区分大小写；`Type::*`
@@ -13,7 +13,7 @@ TypePHP 不再为编译器指令保留任何全局函数名。编译期 API 最�
 
 ## 关键词方法
 
-当前内置关键词方法共 13 个。
+下表列出不带泛型的关键词方法。另有六种容器转换方法和一种回调转换方法，见[泛型总览](GENERICS.md)。
 
 | 名称 | 等价行为 | 说明 |
 | --- | --- | --- |
@@ -35,7 +35,7 @@ TypePHP 不再为编译器指令保留任何全局函数名。编译期 API 最�
 
 - `toAny()`、`toRef()` 不接受参数。
 - `toRef()` 只适用于可取引用的接收者。
-- 关键词方法优先于普通方法和 universal method 分派。
+- 类可以实现 `toInt`、`toFloat`、`toString`、`toBool`、`toArray`。公开、非静态、零参数且返回类型精确匹配的真实方法优先于默认转换。扩展方法不能覆盖内置关键词方法。
 
 `instanceOf()` 接受一个类名参数，支持类名字符串、动态类名表达式和 `ClassName::class`，
 也支持命名参数 `class:`。方法名不区分大小写，不能被用户类、接口或 Trait 重新声明，
@@ -64,6 +64,7 @@ if ($value->instanceOf(User::class)) {
 
 | 名称 | 作用 | 主要限制 |
 | --- | --- | --- |
+| [`std::thread($entry, ...$args)`](STD_THREAD_DESIGN.md) | 将内联匿名函数或箭头函数编译为具名入口，启动工作线程并返回 `Std\Thread`。 | bin Embed、PHP ZTS 和 Swoole 6.3.x（至少 6.3.2）。禁止引用传递。 |
 | `std::int($value)` | 显式创建 native int 表达式。 | 需要 1 个值参数。 |
 | `std::float($value)` | 显式创建 native float 表达式。 | 需要 1 个值参数。 |
 | `std::bool($value)` | 显式创建 native bool 表达式。 | 需要 1 个值参数。 |
@@ -93,18 +94,20 @@ TypePHP AOT 文件使用显式类型实参。PHP 运行时无法解析此语法�
 
 ## Std 容器转换关键词方法
 
-当前 Std 容器转换关键词方法共 6 个。
+六种容器转换方法都把类型写在 `<>` 内，后面的 `()` 留空。类名直接写作 `User`，多维数组写作 `toStdArray<int, [3, 4]>()`。
 
 | 名称 | 作用 | 主要限制 |
 | --- | --- | --- |
-| `toStdArray(Type::Int, 3)` | 从 Box 恢复容器。 | 在函数顶层首次赋给局部变量。 |
-| `toStdVector(Type::Int)` | 从 Box 恢复容器。 | 在函数顶层首次赋给局部变量。 |
-| `toStdMap(Type::Str, Type::Int)` | 从 Box 恢复容器。 | 在函数顶层首次赋给局部变量。 |
-| `toStdOrderedMap(Type::Int, Type::Str)` | 从 Box 恢复容器。 | 在函数顶层首次赋给局部变量。 |
-| `toStdList($valueType)` | 转为整数键强类型 PHP 数组。 | 同契约来源直接赋值；其他来源逐项严格校验键和值。 |
-| `toStdDict($keyType, $valueType)` | 转为强类型 PHP 字典。 | 键类型只能为 `Type::Int` 或 `Type::Str`；其他规则同 `toStdList()`。 |
+| `toStdArray<int, 3>()` | 从 Box 恢复容器。 | 在函数顶层首次赋给局部变量。 |
+| `toStdVector<int>()` | 从 Box 恢复容器。 | 在函数顶层首次赋给局部变量。 |
+| `toStdMap<string, int>()` | 从 Box 恢复容器。 | 在函数顶层首次赋给局部变量。 |
+| `toStdOrderedMap<int, string>()` | 从 Box 恢复容器。 | 在函数顶层首次赋给局部变量。 |
+| `toStdList<V>()` | 转为整数键强类型 PHP 数组。 | 同契约来源直接赋值；其他来源逐项严格校验键和值。 |
+| `toStdDict<K, V>()` | 转为强类型 PHP 字典。 | 键类型只能为 `int` 或 `string`；其他规则同 `toStdList<T>()`。 |
 
-前四种方法检查已有 Box 的种类、元素类型和维度，类型不符时抛出 `TypeError`。例如 `$items = $boxes['items']->toStdVector(Type::Int);` 会保留原 Box，后续替换数组元素不影响该局部变量。后两种方法和泛型 list、dict 的已有值转换共用逻辑。
+前四种方法检查已有 Box 的种类、元素类型和维度，类型不符时抛出 `TypeError`。例如 `$items = $boxes['items']->toStdVector<int>();` 会保留原 Box，后续替换数组元素不影响该局部变量。后两种方法和泛型 list、dict 的已有值转换共用逻辑。
+
+回调使用第七个泛型转换方法 `$fn = $value->toStdFunc<(User): int>();`。它检查已有匿名闭包的签名，保留原闭包和捕获值。签名不匹配时抛出 `TypeError`。含 Native Class 的回调不能从动态值恢复。详见[回调设计](STD_FUNC_DESIGN.md)。
 
 ## 不计入本文清单的机制
 

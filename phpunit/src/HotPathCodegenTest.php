@@ -4,11 +4,66 @@ use TypePhp\CompilerTest;
 
 final class HotPathCodegenTest extends \BaseTest
 {
+    public function testRowArithmeticProbesAndGroupedWritesCaptureOperands(): void
+    {
+        $code = $this->compileFixture();
+        self::assertSame(1, preg_match('/php_hotpathrows\([^\n]*\) \{(.*?)\n\}/s', $code, $match));
+        $body = $match[1];
+        self::assertStringContainsString('php::detail::probeDim(row.unwrap_ptr()', $body);
+        self::assertStringContainsString('intMulOverflow(', $body);
+        self::assertStringContainsString('intSubOverflow(', $body);
+        self::assertStringContainsString('typephp_integer_dim(index.unwrap_ptr())', $body);
+        self::assertMatchesRegularExpression(
+            '/php::copyValue\(\*tmp_var_\d+\).*?php::copyValue\(\*tmp_var_\d+\).*?typephp_update_dim<php::DimUpdate::Add>/s',
+            $body,
+        );
+        self::assertStringContainsString('typephp_append_owned_array(pairs, php::Array{', $body);
+
+        self::assertSame(1, preg_match('/php_hotpathgroupresult\([^\n]*\) \{(.*?)\n\}/s', $code, $match));
+        self::assertStringNotContainsString('typephp_update_dim<', $match[1]);
+    }
+
+    public function testComputedIndicesRequirePureNativeOperandsAndDiscardedWrites(): void
+    {
+        $code = $this->compileFixture();
+        self::assertSame(1, preg_match('/php_hotpathindices\([^\n]*\) \{(.*?)\n\}/s', $code, $match));
+        $body = $match[1];
+        self::assertStringContainsString('typephp_read_dim_into(row, rows, ', $body);
+        self::assertStringContainsString('typephp_update_dim<php::DimUpdate::Increment>(rows, ', $body);
+        self::assertStringContainsString('typephp_update_dim<php::DimUpdate::Subtract>(rows, ', $body);
+        self::assertStringContainsString('php::fn::array_key_first(php::Array(row.unwrap_ptr()))', $body);
+        self::assertStringContainsString('php::fn::array_key_last(php::Array(row.unwrap_ptr()))', $body);
+        self::assertMatchesRegularExpression(
+            '/php::copyValue\([^;]*\+[^;]*\)\};.*php::copyValue\(typephp_dim_arithmetic<false>.*typephp_store_dim\(/s',
+            $body,
+        );
+        self::assertMatchesRegularExpression(
+            '/php::copyValue\(typephp_dim_arithmetic<true>.*php::copyValue\(i\).*typephp_store_dim\(/s',
+            $body,
+        );
+
+        self::assertSame(1, preg_match('/php_hotpatheffectfulindices\([^\n]*\) \{(.*?)\n\}/s', $code, $match));
+        self::assertStringNotContainsString('typephp_read_dim_into(', $match[1]);
+        self::assertStringNotContainsString('typephp_update_dim<', $match[1]);
+        self::assertSame(2, substr_count($match[1], 'i++'));
+    }
+
+    public function testOnlyDiscardedArrayConcatenationsUpdateSlotsDirectly(): void
+    {
+        $code = $this->compileFixture();
+        self::assertSame(1, preg_match('/php_hotpatharrayconcat\([^\n]*\) \{(.*?)\n\}/s', $code, $match));
+        $body = $match[1];
+        self::assertSame(1, substr_count($body, 'typephp_concat_dim<true>('));
+        self::assertSame(2, substr_count($body, 'typephp_concat_dim('));
+        self::assertSame(2, substr_count($body, 'php::concat('));
+        self::assertMatchesRegularExpression('/php::copyValue\(suffix\).*?php::copyValue\(key\).*?typephp_concat_dim\(/s', $body);
+    }
+
     public function testKnownArrayStatementWritesAvoidResultTemporaries(): void
     {
         $code = $this->compileFixture();
 
-        self::assertStringContainsString('items.assignInteger(0L, value);', $code);
+        self::assertStringContainsString('typephp_assign_integer_index(items, 0L, value);', $code);
         self::assertStringContainsString('items.appendValue(value);', $code);
         self::assertStringContainsString('typephp_update_dim<php::DimUpdate::Add>(items, 0L, value);', $code);
         self::assertStringContainsString('items.item(0L, true) += php::toInt(other.get(0L));', $code);

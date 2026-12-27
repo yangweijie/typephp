@@ -20,7 +20,7 @@ This capability is not an automatic optimization mode for ordinary classes, nor 
 ## 2. Design Goals
 
 1. Properties have a fixed memory layout and can be accessed directly as C++ fields.
-2. Methods continue to compile into the existing `php_*` C++ free functions, whose first parameter is the concrete Native struct's `this_`.
+2. Instance methods compile to C++ member functions. Static methods compile to C++ `static` members without a receiver.
 3. No `zend_class_entry`, Zend object handlers, or Zend method wrapper functions are generated.
 4. No `zend_call_function()` is performed, and no ZendVM dynamic dispatch is used.
 5. The object handle occupies only one machine word; no `std::shared_ptr` or atomic reference counting is used.
@@ -77,7 +77,35 @@ class Child extends Base {}
 ```
 
 `#[Native]` is the formal explicit declaration for Native Class Object. Ordinary classes without this attribute continue into the existing ZendVM Object compilation flow.
-This attribute may only be used on a named `class`; Interface, Trait, and Enum cannot be declared as Native. A Trait may still be injected into a Native Class during the convert phase, but the Trait itself does not form a Native runtime type.
+`#[Native]` applies to named classes, [enums](NATIVE_ENUM.md), and named functions. Interfaces and traits cannot carry the attribute. A Native class can use a trait, including its static methods.
+
+### Static methods and Native functions
+
+```php
+#[Native]
+class Scale
+{
+    public static function twice(int $value): int
+    {
+        return $value * 2;
+    }
+}
+
+#[Native]
+function calculate(int $n): int
+{
+    return Scale::twice($n);
+}
+
+function main(): void
+{
+    echo calculate(21); // 42
+}
+```
+
+TPC resolves `Scale::twice()`, `self::` and `parent::` at compile time and checks visibility and arguments. Static methods have no `$this`. Late static binding via `static::` and dynamic method names are unsupported.
+
+`#[Native]` gives a function a direct C++ entry even when all its parameters and its result are scalars. It has no Zend wrapper or function-table entry. `function_exists('calculate')` and `is_callable('calculate')` return `false`. Conversion to a Zend closure, generators and argument unpacking that needs runtime dispatch are rejected. The global `main()` must remain a regular function to initialize the Zend call stack.
 
 ## 5. Generated C++ Structure
 
@@ -87,9 +115,8 @@ The above code is approximately generated as:
 struct php_app__point {
     php::Float x;
     php::Float y;
+    php::Float length();
 };
-
-php::Float php_app__point__length(php_app__point &this_);
 ```
 
 A Native Class with no parent, no subclasses, and no override methods contains:
@@ -101,10 +128,11 @@ A Native Class with no parent, no subclasses, and no override methods contains:
 - no Zend object header.
 - no property name table or method name table.
 
-When it does not participate in override dispatch, the Native struct contains only fields and generates no C++ member functions. Instance methods in PHP source continue to use TypePHP's current functional ABI:
+The instance method definition and its call use the C++ receiver:
 
 ```cpp
-php::Float php_app__point__length(php_app__point &this_) {
+php::Float php_app__point::length() {
+    auto &this_ = *this;
     return php::fn::sqrt(this_.x * this_.x + this_.y * this_.y);
 }
 ```
@@ -112,18 +140,10 @@ php::Float php_app__point__length(php_app__point &this_) {
 Calls are generated as:
 
 ```cpp
-php_app__point__length(*point);
+point->length();
 ```
 
-The caller performs one null check before dereferencing, and the `php_*` method function may assume `this_` is valid. Ordinary instance methods uniformly use a writable `native_struct &this_`; the ABI does not differ depending on whether the method body mutates properties.
-
-This rule yields the following benefits:
-
-- Fully reuses the current `php_*` method symbol naming and Native Call mechanism.
-- Argument evaluation order, default arguments, type checks, and exception boundaries continue through the existing function generation logic.
-- Native structs that do not participate in inheritance dispatch contain no vtable or member function declarations.
-- All Native structs can be forward-declared and have their fields defined first, then method functions generated uniformly.
-- Getter, Setter, Property Hook, and magic methods can be uniformly lowered into the same kind of free function.
+The caller checks a nullable receiver before dereferencing it. A static call such as `php_scale::twice(21)` requires no receiver or virtual slot. Both forms use the same argument evaluation, default values and type checks.
 
 Native methods generate no Zend method wrapper and are not registered with the ZendVM. The `php_*` symbols of ordinary PHP classes and Native Classes must still go through the existing compiled symbol conflict detection.
 
@@ -230,7 +250,7 @@ Type declarations are used to determine the C++ field layout at compile time. Th
 | `int` | `php::Int` | Native value field |
 | `float` | `php::Float` | Native value field |
 | `int8` / `int16` / `int32` | `int8_t` / `int16_t` / `int32_t` | Stored at the requested width; expressions use `php::Int` |
-| `uint8` / `uint16` / `uint32` | `uint8_t` / `uint16_t` / `uint32_t` | Stored at the requested width; expressions use `php::Int` |
+| `uint8` / `uint16` / `uint32` / `uint64` | `uint8_t` / `uint16_t` / `uint32_t` / `uint64_t` | Stored at the requested width; expressions use `php::Int` |
 | `float32` | `float` | Four-byte storage; expressions use `php::Float` |
 | `string` | `php::Str` | The PHPX RAII string type currently used by TypePHP |
 | `array` | `php::Array` | PHPX RAII array, preserving PHP COW semantics |
@@ -245,20 +265,17 @@ Type declarations are used to determine the C++ field layout at compile time. Th
 
 `string`, `array`, Zend Object, Stream, and mixed fields are still located directly at fixed offsets in the C++ `struct`. The underlying zval or zend object they hold is managed by the PHPX RAII type, but property reads do not require a property hash table, object handler, or ZendVM dispatch.
 
-Fixed-width scalar names apply only to Native Class properties. They select field storage rather than introducing new PHP expression types. Natural C++ alignment and tail padding still apply; TypePHP does not emit packed classes. A flat Native Class containing only scalar fields has the same payload layout and size as its generated C++ class. The Native Heap keeps its GC header immediately before that payload, outside the C++ object size.
+Fixed-width types are allowed only on Native properties (including promoted constructor properties), in [C++ Std containers](STD_CONTAINERS.md) and in [direct inline callbacks for container algorithms](STD_CONTAINERS.md#explicit-widths). Ordinary properties, regular function and method parameters and returns, `std::func` signatures and `std::thread()` entry points reject these types at compile time. Declare these fields directly without nullable or composite types. In PHP expressions and at the Zend VM boundary, fixed-width integers become `int` and `float32` becomes `float`. You are responsible for preventing overflow, sign changes and precision loss when assigning or copying values. Natural C++ alignment and tail padding still apply; TypePHP does not emit packed classes. A flat Native Class containing only scalar fields has the same payload layout and size as its generated C++ class. The Native Heap keeps its GC header immediately before that payload, outside the C++ object size.
+
+Compound assignments on fixed-width integers use the same signed `int` arithmetic as ordinary expressions. Native instance properties, static properties and Std container elements convert the result back to the declared storage type only after computing it. For example, if the `uint64` property `$item->id` holds `7`, then `$item->id %= -3` stores `1`, just as `$item->id % -3` evaluates to `1`. Conversion on write can still truncate a value, overflow or change its sign. See the [fixed-width compound assignment test](../../tests/compiler/native-class/fixed-width-compound.phpt).
+
+A `uint64` field uses `uint64_t` storage, while `php::Int` is a signed 64-bit integer and cannot represent PHP expression values in `[2^63, 2^64 - 1]` without loss. Writing a negative value to an unsigned field and reading it back yields the two's-complement signed interpretation. Overflow, truncation, and sign interpretation are the developer's responsibility; use another storage strategy when full unsigned 64-bit semantics are required.
 
 PHP itself does not allow `resource` as a property type; stream resources in TypePHP should be declared with the existing `Stream` pseudo-type. Types that PHP itself forbids in property declarations, such as `void`, `never`, and `callable`, are likewise forbidden in Native Class.
 
-The following types are forbidden as Native Class instance property types:
+Native Class instances can own `std::array`, `std::vector`, `std::map` and `std::orderedMap` directly as C++ fields. Each instance starts with its own storage. Fixed arrays initialize each element to its default value. Other containers start empty. These fields exclude explicit defaults, hooks, rebinding, PHP references and whole-field `unset`. Use subscripts, `clear()`, `count()` and by-value iteration. Cloning copies the containers and preserves the identity of their object elements.
 
-- `Box`
-- `std\array`
-- `std\vector`
-- `std\map`
-- `std\orderedMap`
-- Other Std Container types added later
-
-These types have independent generic layouts and reference or ownership semantics; embedding them in Native Class would significantly expand the first version's type-combination and lifetime-analysis scope. Developers can use ordinary PHP `array` fields; Native Objects still cannot be stored in a PHP array, because Native Object has no `zval` representation.
+Both fields and container elements can hold Zend Objects. An instance field cannot be declared as `Box`. PHP arrays, Boxes and dynamic calls cannot carry Native Objects.
 
 For example:
 
@@ -468,7 +485,7 @@ static void trace_a(void *ptr, NativeMarkVisitor &visitor) {
 
 `php::Str`, `php::Array`, `php::Object`, `php::Var`, and Stream fields are managed by Zend reference counting, but they cannot hold Native Objects in reverse, so the Native GC does not need to scan them deeply.
 
-Forbidding Native Objects from entering PHP Array, Box, and Zend Object is an important condition for keeping the Native object graph closed and precisely traversable. Local Std Containers and Native Class static containers are an exception. When the element type is explicitly written as a Native Class, the container directly holds typed Native pointers and is traversed by a separate container Root Frame during the GC marking phase. This Root Frame tracks the container rather than the element addresses, so vector/map reallocation does not create dangling roots.
+Local and static Native Containers register their own roots. Native GC scans instance containers while tracing a reachable owner, including pointers in multidimensional arrays. It visits current entries, so reallocation cannot invalidate roots and unreachable cycles can be collected.
 
 ### 8.3 Root Management
 
@@ -534,18 +551,35 @@ The first version must adopt a finalize/destroy separated reclamation flow:
 5. Native Object itself cannot enter the ZendVM, but user `__destruct()` can save `$this` to another Native root, resurrecting the object during finalization; the object's finalized state guarantees the user destructor executes at most once.
 6. After the finalizer completes, rescan roots; user `__destruct()` is separated from the actual C++ field destruction, and only non-resurrected objects undergo C++ destroy and storage release.
 
-### 8.6 Later Stack Allocation Optimization
+### 8.6 Stack allocation for local objects
 
-When escape analysis can prove an object never leaves the current function, it can be stack-allocated directly:
+The compiler examines direct local assignments such as `$point = new Point(...)`. If the local is used only to access properties or call methods that keep `$this` private to the call, PHPX can store the object in a `NativeStackSlot`. The object stays off the Native Heap. The slot uses the type descriptor to report outgoing Native Object references to the GC.
 
-```cpp
-php_app__point point_storage;
-auto *point = &point_storage;
+Loop allocations require a stronger proof. In this example, each iteration constructs a fresh `$point` before using it.
+
+```php
+foreach ($rows as $row) {
+    $point = new Point((int) $row[0], (int) $row[1]);
+    $sum += $point->sum();
+}
 ```
 
-Stack allocation is a later optimization and should not be a first-version correctness dependency. Return values, objects written into another Native Object property, or objects passed to unknown functions are all considered to escape.
+- Loop promotion supports small objects whose instance fields are all integers, floats or booleans. The compiler applies a combined estimated budget of 1 KiB per function for additional loop slots.
+- Both the slot and the pointer are local to the block containing the assignment. Each execution initializes defaults and preserves constructor exception handling. The slot is released on every block exit, including `continue`, `break` and exception unwinding.
+- The compiler keeps heap storage if a loop needs an earlier iteration's object, a caller reads it after the loop, a closure captures it, an unknown function receives it, or a handler needs the previous object after construction fails. Destructors, property hooks and inheritance from another Native Class also prevent promotion.
+- The compiler can omit null checks independently of stack allocation. This also applies to heap objects when one successful assignment precedes every member access and the local cannot be rebound.
 
-A stack Native Object itself does not join the Native Heap, but if it contains Native pointer fields, the GC root descriptor must be able to traverse that stack object's outgoing references.
+Temporary receivers such as `(new Point($x, $y))->sum()` share the same 1 KiB stack budget as loop-local objects. A local alias must be assigned after successful construction in the same iteration. All uses of the alias must stay inside the scope of that assignment. If any alias can escape, the object stays on the heap.
+
+Returning a scalar field by value or passing it to a known scalar value parameter does not expose the object address. A free function in the same file can also borrow the object as its last positional argument when the compiler proves that it only reads scalar fields. Reference parameters, calls that may retain the object and unresolved calls keep the heap allocation.
+
+#### Constructing simple objects
+
+When all instance fields are integers, floats or booleans, the compiler can omit the constructor guard if the class has no constructor or only assigns scalar parameters and literals to fields. Constructor property promotion also qualifies. Field defaults and the existing argument evaluation rules still apply. Exceptions from argument expressions propagate normally.
+
+The compiler must prove that construction cannot throw, trigger GC or publish `$this`. Inheritance, property hooks, destructors, reference parameters and function calls in the constructor retain the full safeguards. PHPX requires the compiler to mark the exact type. A C++ `noexcept` declaration alone cannot establish GC safety.
+
+Stack objects containing only scalars have no outgoing references to trace and can skip root registration. Escaping objects still use the Native Heap and skip only the temporary root and guard during construction. Heap allocation can still trigger collection and propagate finalizer exceptions.
 
 ### 8.7 Request Shutdown
 
@@ -716,20 +750,13 @@ The first version deterministically adopts the Wren-style precise, non-moving, s
 - Circular objects and ordinary unreachable objects are reclaimed with the same algorithm.
 - After collection completes, the live byte count is used to compute the next threshold.
 
-The first version adopts the following fixed defaults:
+Before an allocation would take the Native Heap over 1 MiB for the first time, the runtime performs a full collection and compares live bytes with the previous heap size.
 
-- First collection threshold: 16 MiB.
-- Minimum post-collection threshold: 1 MiB.
-- Live-heap growth ratio: 50%.
-- Next collection threshold: `max(1 MiB, liveBytes + liveBytes * 50%)`.
+- If at most 1/16 of the bytes survive, the next threshold follows the usual rule of `max(1 MiB, liveBytes + liveBytes * 50%)`.
+- If more than 1/16 survive, the next threshold alone is raised to at least 16 MiB to avoid repeatedly scanning a growing graph during startup.
+- All subsequent collections use the usual rule. Live bytes include protected objects allocated by finalizers.
 
-The adaptive growth strategy follows Wren's mature design; TypePHP sets the first threshold to a rounder 16 MiB.
-The threshold automatically scales with the actual live byte count after each collection cycle,
-but does not read PHP `memory_limit`, host physical memory, or container memory. PHP `memory_limit` targets
-Zend request memory, and the common 128 MiB default cannot represent the Native Heap budget of a long-running TypePHP program;
-scaling the threshold proportionally to host memory would also make the same program behave unstably on different machines.
-
-16 MiB only represents the cumulative Native allocation allowed before the first full collection is triggered, and is not a reservation or an immediate request for 16 MiB. The 1 MiB lower bound prevents a small live set from repeatedly triggering stop-the-world collections; the 50% headroom is a more conservative compromise between scan CPU and extra memory than Go's default 100%, because the first-version collector is a single-threaded stop-the-world collector, not a concurrent collector. These internal constants can only be adjusted later based on TypePHP's real allocation rate, survival rate, pause time, and peak-memory benchmarks; no language-level GC tuning interface is exposed.
+Thresholds trigger collection without reserving memory. They are independent of PHP's `memory_limit` and host memory size. Applications should not rely on a specific collection count or finalization time.
 
 The main reason for choosing stop-the-world over incremental GC is that object passing, field assignment, and reference updates in TypePHP programs can be extremely dense. Incremental tri-color GC must maintain the color invariant during marking, adding a write barrier to the Native pointer field write path. Even if the barrier's normal path is only one branch, it still affects the most important high-frequency path.
 
@@ -790,8 +817,11 @@ Returning a Native Object returns a pointer:
 php_app__point *php_create_point();
 ```
 
-Non-nullable class parameters perform one null-pointer check at function entry. Definitely-non-null member accesses should not be checked repeatedly.
-nullable classes must use `?Point`, using the same pointer representation, with `nullptr` denoting `null`.
+PHP implementations check non-null object parameters on entry. Calls into external C++ implementations check arguments and results at the call site. Proven non-null member accesses need no repeated check.
+
+Overrides may widen parameter nullability and narrow return nullability. Read-write properties must retain the parent’s nullability. Assigning a literal `null` to a non-null property fails at compile time. An indirect null raises `Error` before the write. The right operand is evaluated once and the previous value is preserved. See the [non-null regression test](../../tests/compiler/native-class/non-null-contracts.phpt).
+
+Declare a nullable type explicitly as `?Point`. It uses the same pointer representation, with `nullptr` denoting `null`.
 The implicit nullable declaration `Point $value = null` is not supported; it must be written as `?Point $value = null`.
 `Point|null`, other unions/intersections, Native variadic parameters, and Native reference returns are not supported.
 Parameters and return values must explicitly declare a concrete Native Class (or its nullable form), and cannot be passed through a `mixed`, `object`, or Interface carrier.
@@ -816,6 +846,105 @@ function maybeBar(?Point $point): void
 
 Both use the `php_app__point *` C++ ABI, but the contracts differ: `bar()` rejects `nullptr` before executing the first user statement; `maybeBar()` accepts `nullptr`. This entry guarantee only constrains the incoming value; the function may still reassign its own local pointer slot to `null` internally, without changing the caller's variable slot.
 
+### 9.1 Native call verification
+
+**Native Objects and all four Std containers of Native Objects work as parameters and return values.** Container parameters use references. Returning a container copies its contents.
+
+| Implementation and call form | Object parameter | Object return | Container parameter | Container return |
+| --- | --- | --- | --- | --- |
+| PHP `#[Native]` function | Pass | Pass | Pass | Pass |
+| PHP Native instance method | Pass | Pass | Pass | Pass |
+| PHP Native static method | Pass | Pass | Pass | Pass |
+| C++ `#[Native]` function | Pass | Pass | Pass | Pass |
+| Ordinary Native stub instance method | Pass | Pass | Pass | Pass |
+| Ordinary Native stub static method | Pass | Pass | Pass | Pass |
+| C++ Native Class instance method | Pass | Pass | Pass | Pass |
+| C++ Native Class static method | Pass | Pass | Pass | Pass |
+
+Both container columns cover separate checks for `std::vector<Item>`, `std::array<Item, [2]>`, `std::map<string, Item>` and `std::orderedMap<string, Item>`. All four gave the same results. `std::list<Item>` and `std::dict<string, Item>` use PHP arrays and cannot hold Native Objects, so neither works as a parameter or return type.
+
+- **Pass** means the program compiled, linked and ran on Ubuntu 24.04 under WSL with GCC 13.3 and PHP 8.5.13. The two runs used an ordinary Native class and a C++ Native Class with a `#[CxxType]` field as `Item`. Each checked 8 object round trips and 32 container parameter and return combinations.
+- **Container parameters** use C++ references such as `php::StdMap<php::Str, php_item *> &`. Types must match exactly. The caller retains ownership. C++ implementations must not keep the reference after the call.
+- **Container returns** require an explicit type on a `#[Native]` function or a Native Class method. The kind, key type, element class and fixed array dimensions must match exactly.
+
+Here the instance method passes the same map to a static method, which forwards it to a Native function. Each call returns the object stored in the map. The program prints `int(42)` twice.
+
+```php
+<?php
+#[Native]
+class Item
+{
+    public int $value = 0;
+}
+
+#[Native]
+function lookup(std::map<string, Item> $items): Item
+{
+    return $items['user'];
+}
+
+#[Native]
+class Catalog
+{
+    public function put(std::map<string, Item> $items, Item $item): Item
+    {
+        $items['user'] = $item;
+        return self::get($items);
+    }
+
+    public static function get(std::map<string, Item> $items): Item
+    {
+        return lookup($items);
+    }
+}
+
+function main(): void
+{
+    $items = std::map<string, Item>();
+    $catalog = new Catalog();
+    $item = new Item();
+    $result = $catalog->put($items, $item);
+    $result->value = 42;
+    var_dump($items['user']->value, $item->value);
+}
+```
+
+### 9.2 Returning containers by value
+
+Using `Item` from the previous example, adding, replacing or removing entries in the copy leaves the source unchanged. Both containers see property updates to the same object.
+
+```php
+#[Native]
+function snapshot(std::map<string, Item> $items): std::map<string, Item>
+{
+    return $items;
+}
+
+function inspect(Item $item): void
+{
+    $source = std::map<string, Item>();
+    $source['user'] = $item;
+    $copy = snapshot($source);
+    $copy['user']->value = 42;
+    $source->clear();
+    var_dump(count($source), count($copy), $item->value);
+    // int(0), int(1), int(42)
+}
+```
+
+The caller allocates the result and registers a `NativeContainerRootFrame` before passing a hidden C++ output reference. Returns preserve object identity without cloning Native Objects. TPC generates the following code for PHP implementations.
+
+| Return source | Example generated C++ | Cost |
+| --- | --- | --- |
+| Owned local Vector, Map or OrderedMap at a top-level exit | `typephp_result = std::move(items_ref);` | Transfers storage, typically O(1) |
+| Direct top-level return of a call | `php_build(typephp_result, item);` | Reuses the caller’s result slot without copying elements in the forwarding layer |
+| Borrowed parameter or object property | `typephp_result = items_ref;` | O(n) to copy the entries and preserve the source |
+| Fixed Array | `typephp_result = grid_ref;` | O(n) to assign the inline elements |
+
+A `try` return is saved separately before `finally` runs, so cleanup can still read or change the source. If the return resumes, the snapshot of a dynamic container can move into the result slot. For nested returns that may throw, TPC publishes the temporary result only on success. A `catch` can then return a fresh result without inheriting partially written entries.
+
+Bind the result to a fresh top-level local in a function, pass it directly to a matching parameter or forward it from another Native function. This path stays statically typed without a Box or ZendVM dispatch. See the [runtime test](../../tests/compiler/native-class/container-returns.phpt) and [forced GC test](../../phpunit/code/incremental-declarations/cxx-native/consumer.php).
+
 ## 10. ZendVM Boundary
 
 Native Object has no corresponding `zval` representation, so it can only be passed to parameters that explicitly accept the same Native Class or its Native base class. Interface is only used to validate Native Class declaration contracts and cannot serve as a carrier for Native Object parameters, properties, variables, or return values.
@@ -839,9 +968,9 @@ The first version forbids a Native Object from being:
 - Used as the receiver of dynamic callbacks such as `call_user_func()`.
 - Saved into ZendVM global variables or object properties.
 
-Box cannot hold Native Objects. Local and Native Class static containers of types `std::array`, `std::vector`, `std::map`, and `std::orderedMap` can use a concrete `NativeClass::class` as the value type and hold that class or its Native subclasses. Ordinary PHP arrays still cannot hold Native Objects.
+Box cannot hold Native Objects. Local variables and Native Class instance and static properties of types `std::array`, `std::vector`, `std::map`, and `std::orderedMap` can use a concrete Native Class as the value type and hold that class or its Native subclasses. Ordinary PHP arrays still cannot hold Native Objects.
 
-For a local container, a top-level variable in the creating function owns the C++ storage and its GC root. Direct calls to functions and methods can pass the container through `std::array<T, N>`, `std::vector<T>`, `std::map<K, T>` or `std::orderedMap<K, T>` parameters. The container kind, key type, element class and array dimensions must match exactly. Omit `&`.
+For a local container, a top-level variable in the creating function owns the C++ storage and its GC root. Direct calls to functions and methods can pass the container through `std::array<T, [N]>`, `std::vector<T>`, `std::map<K, T>` or `std::orderedMap<K, T>` parameters. The container kind, key type, element class and array dimensions must match exactly. Omit `&`.
 
 ```php
 #[Native]
@@ -891,7 +1020,7 @@ In **PHP-FPM extension mode**, a worker can serve many requests. PHPX blocks acc
 
 Use a named class, `self::` or `parent::`. A subclass shares inherited storage unless it redeclares the property. The compiler supports indexed access, `count`, by-value `foreach` and direct calls with exactly matching parameter types. It rejects replacement, PHP references and `unset` of the entire container, dynamic property names and late static binding with `static::`.
 
-The compiler rejects `$map->toAny()`, `std::any($map)` and Box conversions. `std::list<T>` and `std::dict<K, V>` use PHP arrays, so they cannot store `$map` even with a `any` value type. The compiler also rejects storage in globals, function statics, instance properties or Zend class properties. It also rejects returns, closure captures, PHP references and dynamic ZendVM calls.
+The compiler rejects `$map->toAny()`, `std::any($map)` and Box conversions. `std::list<T>` and `std::dict<K, V>` use PHP arrays, so they cannot store `$map` even with a `any` value type. The compiler also rejects storage in globals, function statics or Zend class properties. It also rejects closure captures, PHP references and dynamic ZendVM calls.
 
 Any behavior crossing the ZendVM boundary should throw a FatalError at compile time. The compiler must not silently box or degrade, because that makes the performance model unpredictable.
 
@@ -1165,14 +1294,9 @@ A Native Class containing non-copyable fields must explicitly forbid clone; usin
 
 ### 15.1 Construction
 
-`new` creates the structure in the Native Heap, then directly calls the `php_*` free function corresponding to the constructor:
+The compiler first checks the lifetime of the object. It uses `NativeStackSlot::constructObject()` for eligible local objects and `php::nativeConstructObject<T>()` for Native Heap allocations. Both paths call the generated C++ constructor, which initializes the fields before running the PHP `__construct()` method. Section 8.6 describes when the compiler can omit constructor safeguards.
 
-```cpp
-auto *object = native_heap.make<php_app__user>();
-php_app__user____construct(*object, args...);
-```
-
-When the constructor throws an exception, the already-initialized fields must be destroyed, and the object must be removed from the Native Heap's active object set.
+When construction fails, the runtime rethrows the original exception. It immediately releases an unpublished object. If the constructor published `$this` before throwing, the runtime keeps the reachable object alive and suppresses its PHP destructor.
 
 Consistent with other TypePHP classes, `__construct()` can only be triggered by `new`. Explicitly calling `$object->__construct()` reports an error at compile time, to avoid re-initializing an already-alive Native Object.
 
@@ -1339,12 +1463,12 @@ Explicit conversion makes the allocation cost and the object-graph conversion bo
 | Native Object as PHP array key | Not supported; compile-time FatalError |
 | Native Object as `[]` receiver | When implementing `ArrayAccess`, supports direct read/write, append, `isset`, `empty`, `??`, and `unset`; directly generates Native `offset*()` calls |
 | Native `ArrayAccess` element indirect modification | `++/--`, compound assignment, `??=`, nested writes, property writes, and taking references not supported; compile-time FatalError |
-| Box/Std Container instance properties | Not supported |
+| Std Container instance properties | Owned by the instance. Elements can be Zend Objects or typed Native Objects. Box fields remain unsupported |
 | Native Class static properties | AOT access only, with per-request initialization and cleanup |
 | Box holding Native Object | Not supported |
 | Local Std Container holding Native Object | Only supports function top-level local variables and concrete Native class value types; the container Root Frame participates in GC tracing |
 | Native Class static Std Container | Per-request storage and tracing of Native elements, indexed access and direct calls |
-| Passing a Std Container with Native elements | Direct calls with exactly matching container types use C++ references |
+| Passing a Std Container with Native elements | PHP implementations and local C++ stubs accept exactly matching types by C++ reference. Returns copy the container and preserve object identity. See section 9.2. |
 | Native Class property circular references | Supported, pointer fields plus Native tracing GC |
 | TypePHP global/static local | Supported; ZTS uses thread-local request roots, RSHUTDOWN cleanup |
 | `$GLOBALS` access to Native global | Literal or compile-time-evaluable string constants map to the same C++ slot; dynamic keys do not support Native Object |
@@ -1445,13 +1569,13 @@ Completed implementation phases:
    ABI pre-discovery.
 
 `json_encode()` is confirmed as not supporting Native Object directly; use the explicit `toArray()` boundary.
-Stack allocation and escape analysis remain separate later performance optimizations, not part of the current object model's correctness.
+Section 8.6 covers escape analysis and stack allocation for local objects.
 Every implemented capability has corresponding PHPT, PHPUnit, or PHPX C++ tests; see the acceptance matrix for the detailed correspondence.
 
 ## 21. Parameters Determined but Still Requiring Performance Validation
 
 - Native Object can never be converted or assigned to an Interface type; `implements` only provides compile-time contract
   validation, and the first version provides no call-site specialization, fat pointers, or interface tables.
-- The Native Heap uses a 16 MiB first threshold, 1 MiB minimum threshold, and 50% live-heap headroom.
+- The Native Heap samples survival at 1 MiB and adjusts thresholds as described in section 8.9.
 
 These conventions are already fixed. Later benchmarks may adjust the GC's internal values, but must not change the basic design that Native Object has no Interface type erasure, no Zend representation, and a raw-pointer Native Call hot path.

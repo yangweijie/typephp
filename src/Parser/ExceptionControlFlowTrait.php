@@ -7,6 +7,7 @@
 
 namespace TypePhp\Parser;
 
+use TypePhp\Entity\FunctionDef;
 use TypePhp\Type;
 
 use PhpParser\Node;
@@ -16,6 +17,62 @@ use TypePhp\Transform\FinallyLowering;
 
 trait ExceptionControlFlowTrait
 {
+    // Keep ordinary calls on the throwing ABI. A direct caller with an
+    // immediately enclosing catch may request the constructed object instead.
+    protected function canSplitThrowFactory(Node\Stmt\Function_ $node, FunctionDef $function): bool
+    {
+        if ($this->debug || $this->isWasiTarget() || $node->attrGroups || count($node->stmts) !== 1
+            || !$node->stmts[0] instanceof Node\Stmt\Expression
+            || !$node->stmts[0]->expr instanceof Expr\Throw_
+            || $function->returnTypeCheck || $function->containerReturn || $function->callbackReturn
+            || !in_array($function->returnType, [Type::VAR, Type::VOID], true)) {
+            return false;
+        }
+        $new = $node->stmts[0]->expr->expr;
+        if (!$new instanceof Expr\New_ || !$new->class instanceof Node\Name) {
+            return false;
+        }
+        // The transfer must not move any observable cleanup across the throw.
+        foreach ($function->argInfoList as $param) {
+            if ($param->byRef || $param->variadic || $param->nullable || $param->typeCheck
+                || !$this->isStrictScalarType($param->type)) {
+                return false;
+            }
+        }
+        $parameters = array_column($function->argInfoList, 'phpName');
+        foreach ($new->args as $arg) {
+            if (!$arg instanceof Node\Arg || $arg->unpack || $arg->byRef || $arg->name
+                || !($arg->value instanceof Node\Scalar\String_ || $arg->value instanceof Node\Scalar\Int_
+                    || $arg->value instanceof Expr\Variable && in_array($arg->value->name, $parameters, true))) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    private function isTerminalThrowCall(Expr $expr): bool
+    {
+        if (!$expr instanceof Expr\FuncCall || !$expr->name instanceof Node\Name || $expr->isFirstClassCallable()) {
+            return false;
+        }
+        foreach ($expr->args as $arg) {
+            if (!$arg instanceof Node\Arg || $arg->unpack || $arg->byRef || $arg->name
+                || !($arg->value instanceof Node\Scalar\String_ || $arg->value instanceof Node\Scalar\Int_
+                    || $arg->value instanceof Expr\Variable && is_string($arg->value->name))) {
+                return false;
+            }
+        }
+        $target = $this->resolveStaticFunctionCallTarget($expr->name);
+        $native = $this->findNativeFunction($target['nativeLookup']);
+        if (!$native) {
+            return false;
+        }
+        $callee = $this->getFunction($native);
+        return $callee->throwFactory && $callee->sourceFile === $this->file
+            && count($callee->argInfoList) === count($expr->args)
+            && !$this->shouldUseDynamicCallForNativeArgs($native, $expr->args);
+    }
+
     protected function parseThrow(mixed $expr): string
     {
         if ($this->method === '__destruct') {
@@ -36,16 +93,23 @@ trait ExceptionControlFlowTrait
 
         [$ex, $beforeStmts, $afterStmts] = $this->parseExprWithCapturedStmts($expr->expr);
         $this->appendCapturedStmtLinesToContext($beforeStmts);
+        $factory = $this->functionDef?->throwFactory && !$this->context->inClosure;
         if ($afterStmts) {
             // Evaluate and retain the exception before releasing its receiver
             // or other operand temporaries. Cleanup after throw is unreachable.
-            $tmpVar = $this->addTmpVar(Type::VAR);
+            $tmpVar = $this->addTmpVar($factory ? Type::OBJECT : Type::VAR);
             $this->addBeforeStmtLine($tmpVar . ' = ' . $ex . ';');
             $this->appendCapturedStmtLinesToContext($afterStmts);
-            return 'php::throwValue(php::takeValue(' . $tmpVar . '))';
+            return $factory ? 'return ' . $tmpVar : 'php::throwValue(php::takeValue(' . $tmpVar . '))';
+        }
+        if ($factory) {
+            return 'return ' . $ex;
         }
         if ($this->isNewExpr($expr->expr)
             || ($this->isVarExpr($expr->expr) && $type === Type::OBJECT)) {
+            if (($target = $expr->getAttribute('localThrowTarget')) !== null) {
+                return $target . ' = typephp_throw_to_catch(' . $ex . ')';
+            }
             return 'php::throwException(' . $ex . ')';
         }
         return 'php::throwValue(' . $ex . ')';
@@ -63,36 +127,52 @@ trait ExceptionControlFlowTrait
         $code = $this->parseBeforeStmtLines();
         $exVar = $this->genTmpVarName();
         $this->addLocalVar($exVar, Type::VAR);
-        // A protected region may be re-entered after an enclosing catch
-        // handles its exception. Do not rethrow a previous iteration's value.
-        $code .= $exVar . ' = php::null;' . PHP_EOL . 'try {';
-        $catches = $v->catches;
+        $stmts = $v->stmts;
+        $last = array_key_last($stmts);
+        $tail = $last === null ? null : $stmts[$last];
+        // A terminal throw always transfers to this dispatch, including when
+        // evaluating its operand throws. No cleanup or finally may be skipped.
+        $direct = !$this->debug && !$this->isWasiTarget() && !$this->inGeneratorBody
+            && $tail instanceof Node\Stmt\Expression
+            && (($tail->expr instanceof Expr\Throw_ && $tail->expr->expr instanceof Expr\New_)
+                || $this->isTerminalThrowCall($tail->expr));
+        if ($direct) {
+            $stmts[$last] = clone $tail;
+            $stmts[$last]->expr = clone $tail->expr;
+            $stmts[$last]->expr->setAttribute('localThrowTarget', $exVar);
+        }
 
-        $code .= PHP_EOL;
-        $code .= $this->parseBlockStmts($v->stmts);
-        $code .= $this->getIndent() . '}';
-
-        $code .= ' catch (zend_object *_ex) {' . PHP_EOL;
-        $code .= $this->withIndentedBlock(function () use ($exVar, $catches): string {
+        $code .= 'try {' . PHP_EOL . $this->parseBlockStmts($stmts);
+        $code .= $this->getIndent() . '} catch (zend_object *) {' . PHP_EOL;
+        $code .= $this->withIndentedBlock(function () use ($exVar, $v, $direct): string {
             $code = $this->getIndent() . $exVar . ' = php::catchException();' . PHP_EOL;
-            if ($catches) {
-                $catchMatched = $this->genTmpVarName();
-                $code .= $this->getIndent() . 'bool ' . $catchMatched . ' = false;' . PHP_EOL;
-                foreach ($catches as $catch) {
-                    $code .= $this->parseCatch($catch, $exVar, $catchMatched) . PHP_EOL;
-                }
-            }
-            return $code;
+            return $direct ? $code : $code . $this->parseCatchDispatch($v->catches, $exVar);
         });
-        $code .= $this->getIndent() . '}' . PHP_EOL;
+        $code .= $this->getIndent() . '}';
+        if ($direct) {
+            $code .= PHP_EOL . $this->getIndent() . '{' . PHP_EOL;
+            $code .= $this->withIndentedBlock(fn() => $this->parseCatchDispatch($v->catches, $exVar));
+            $code .= $this->getIndent() . '}';
+        }
+        return $code;
+    }
 
+    private function parseCatchDispatch(array $catches, string $exVar): string
+    {
+        $code = '';
+        if ($catches) {
+            $catchMatched = $this->genTmpVarName();
+            $code .= $this->getIndent() . 'bool ' . $catchMatched . ' = false;' . PHP_EOL;
+            foreach ($catches as $catch) {
+                $code .= $this->parseCatch($catch, $exVar, $catchMatched) . PHP_EOL;
+            }
+        }
         $rethrow = $this->inGeneratorBody
             ? 'typephp_fiber_rethrow(' . $exVar . ');'
             : 'php::throwException(php::Object(' . $exVar . '));';
-        $code .= 'if (' . $exVar . ') {' . PHP_EOL;
+        $code .= $this->getIndent() . 'if (' . $exVar . ') {' . PHP_EOL;
         $code .= $this->withIndentedBlock(fn() => $this->getIndent() . $rethrow . PHP_EOL);
-        $code .= $this->getIndent() . '}';
-
+        $code .= $this->getIndent() . '}' . PHP_EOL;
         return $code;
     }
 

@@ -3,7 +3,7 @@
 This guide covers four C++ containers and their [generic declarations](TYPE_ANNOTATIONS.md). For lists and dictionaries backed by Zend Arrays, see [Typed PHP arrays](TYPED_ARRAYS.md).
 
 > The [glossary](GLOSSARY.md) reserves Native Container for Std Containers of [Native Objects](NATIVE_CLASS_OBJECT.md).
-> They use direct C++ storage and support typed reference parameters and Native Class static properties.
+> They use direct C++ storage and support typed reference parameters and both instance and static properties of Native Classes.
 > Ordinary local Std Containers typically use PHPX Box. See [object storage and passing](OBJECT_STORAGE_AND_PASSING_MODELS.md).
 
 The Swoole AOT compiler provides PHP with a set of `std` strongly-typed containers for replacing PHP Arrays in some performance-sensitive paths under AOT compile scenarios. They keep access syntax close to PHP while letting the compiler obtain a definite element type, key type, and container structure, thereby generating more direct, lower-overhead C++ code.
@@ -100,6 +100,459 @@ Currently supported:
 - `std::map`
 
 Their goal is not to fully replace PHP Array, but to be used in performance-sensitive, structurally stable, and clearly-typed code paths.
+
+### Looking up and copying elements
+
+Vector, Array, Map, OrderedMap, List and Dict support the following methods. `K` is the key type and `T` is the element type. Vector, Array and List take `int` indices.
+
+The methods in this table require a fixed number of positional arguments. Named arguments, argument unpacking, call-site `&` and first-class callable syntax such as `$v->copy(...)` are unsupported.
+
+| Method | Behavior |
+| --- | --- |
+| `count(): int` | Returns the number of entries. For a multidimensional Array, it returns the outer length. |
+| `isEmpty(): bool` | Equivalent to `count() === 0`. A fixed Array keeps every slot after `clear()`. |
+| `keyExists(K $key): bool` | Checks whether a key or index exists. An existing slot containing `null` counts as present. |
+| `contains(T $value): bool` | Scans values using strict comparison. For Map and OrderedMap, use `keyExists()` to search keys. |
+| `getOrDefault(K $key, T $default): T` | Returns the default only for a missing key or an out-of-range index. It never inserts an entry. |
+| `copy()` | Returns an independent container with the same keys, element type and fixed array shape. |
+
+The one-argument form `contains($value)` checks the element type and compares strictly. List and Dict also support the PHP array form `contains($value, $strict)`, which calls `in_array($value, $array, $strict)`. Pass `false` for loose comparison. C++ containers accept only the one-argument form.
+
+```php
+$scores = std::map<string, uint16>(['alice' => 90]);
+$backup = $scores->copy();
+$scores->clear();
+var_dump($scores->isEmpty(), $backup->count());       // true, 1
+var_dump($backup->keyExists('alice'));                 // true
+var_dump($backup->contains(90));                       // true
+echo $backup->getOrDefault('bob', 0);                  // 0
+```
+
+Like other method calls, `getOrDefault()` evaluates all arguments, including the default expression even when the key exists. A List may have gaps, so lookups check the actual keys. Each element of a multidimensional Array is a row. A row passed to `contains()` or used as a default must match the element type and remaining dimensions.
+
+Keys and values follow the same type checks and conversions as writes. Known mismatches fail at compile time. Invalid dynamic arguments throw `TypeError`. Conversions to fixed-width integers or `float32` can lose precision, change sign or overflow. Check the range yourself. Reads expose PHP `int` or `float` values.
+
+`copy()` duplicates the container structure. List and Dict use PHP array copy-on-write. Object elements keep their identity, and `contains()` compares objects by identity. Changing an object's properties through the copy affects the original object. Removing an entry from the copy leaves the original container intact. A copy containing Native objects still requires a matching typed destination and cannot be converted to `any`.
+
+### Taking elements out of a Vector
+
+```php
+$v = std::vector<int>([10, 20, 30]);
+echo $v->remove(1); // 20
+echo $v[1];         // 30
+echo $v->pop();     // 30
+echo $v->count();   // 1
+```
+
+- `pop(): T` removes and returns the last element in O(1) time. An empty Vector throws `UnderflowException`.
+- `remove(int $index): T` removes and returns the indexed element, shifting later elements one position toward the front. This takes O(n) time in the worst case. A negative or out-of-range index throws `OutOfBoundsException`.
+- Both methods shorten the Vector. `unset($v[$index])` resets the slot and preserves the length. Calling `pop()` or `remove()` on the same Vector during iteration throws `Error`, even through an alias.
+
+### Writing to a Vector and filling arrays
+
+```php
+$v = std::vector<uint16>();
+$v->reserve(8);
+$v->push(10);
+$v->push(30);
+$v->insert(1, 20);    // [10, 20, 30]
+echo $v->first();     // 10
+echo $v->last();      // 30
+$v->resize(5);        // [10, 20, 30, 0, 0]
+$v->fill(7);          // [7, 7, 7, 7, 7]
+echo $v->count();     // 5
+var_dump($v->capacity() >= 8); // true
+```
+
+- `push(T $value): void` is equivalent to `$v[] = $value`. `insert(int $index, T $value): void` shifts later elements one position to the right. Inserting at `count()` appends an element. A negative index or an index greater than `count()` throws `OutOfBoundsException`.
+- `resize(int $size): void` changes the length. Shrinking drops trailing elements. Growing adds default values such as `0` for integers and `null` for Native object slots. A negative size throws `ValueError`.
+- `capacity(): int` returns the number of elements that fit in the allocated space. `reserve()` reserves space while keeping the current length. Capacity can exceed the requested amount.
+- During iteration, do not call `push()`, `insert()` or `resize()` on the same Vector.
+
+Vector and fixed Array both support `first()`, `last()` and `fill()`. The first two read an endpoint without changing the length and throw `UnderflowException` on an empty container. `fill(T $value): void` replaces all existing elements and evaluates its argument once. Passing an object makes every slot refer to that same object.
+
+For multidimensional Arrays, `first()` and `last()` return independent row copies. `fill()` fills every dimension. You can also fill a single row.
+
+```php
+$grid = std::array<int16, [2, 3]>();
+$grid->fill(-1);
+$grid[1]->fill(9);
+echo $grid->first()->last(); // -1
+echo $grid[1][2];            // 9
+```
+
+### Inserting, removing and extracting map entries
+
+```php
+$scores = std::orderedMap<string, float32>();
+var_dump($scores->insert('bob', 90.5)); // true
+var_dump($scores->insert('bob', 80.0)); // false
+$scores->insert('alice', 95.0);
+$names = $scores->keys();     // std::vector<string>
+$points = $scores->values();  // std::vector<float32>
+echo $names->first();         // alice
+echo $points->last();         // 90.5
+var_dump($scores->remove('bob')); // true
+var_dump($scores->remove('bob')); // false
+```
+
+For Map and OrderedMap, `insert(K $key, T $value): bool` inserts only if the key is missing. An existing key keeps its value and the call returns `false`. Use `$scores[$key] = $value` to overwrite an entry. `remove(K $key): bool` reports whether it removed the key. Both methods are forbidden during iteration.
+
+`keys()` and `values()` create independent `std::vector<K>` and `std::vector<T>` results in iteration order. OrderedMap sorts by key. Map has no guaranteed order. Leave the map unchanged between calls to match up keys and values by index. Both operations take O(n) time and extra space. Use `foreach` for a single pass.
+
+Results retain fixed-width storage. Check ranges before inserting, as a converted key may coincide with an existing key. For Native objects, `values()` copies references and preserves object identity. Receive or pass the result as a matching typed Vector.
+
+### Searching, slicing and sorting
+
+```php
+$v = std::vector<int>([10, 20, 30, 40, 50]);
+echo $v->indexOf(20);     // 1
+echo $v->swapRemove(1);   // 20
+// [10, 50, 30, 40]
+$v->sort();               // [10, 30, 40, 50]
+$tail = $v->slice(-2);    // [40, 50]
+$v->reverse();            // [50, 40, 30, 10]
+echo $tail->first();      // 40
+```
+
+- Vector's `swapRemove(int $index): T` fills the gap with the last element and returns the removed element. It takes O(1) time and can change the order. An invalid index throws `OutOfBoundsException`. Use `remove()` to keep the order.
+- On Vector and Array, `indexOf(T $value): int` uses the same comparison as `contains()` and returns the first matching index or `-1`. `reverse(): void` reverses the sequence in place. On multidimensional Arrays these methods search or reverse whole rows along the first dimension.
+- On Vector and one-dimensional Array, `slice(int $offset, int $length): std::vector<T>` returns an independent typed Vector. Omit the length to take the rest. A negative offset counts from the end. A negative length excludes that many trailing elements. Out-of-range slices return the available portion or an empty Vector.
+- On Vector and one-dimensional Array, `sort(): void` performs a stable, ascending sort in place for numbers, booleans and strings. Strings use byte order. Objects require a comparator. Pass two elements to the comparator and return a negative integer, zero or a positive integer to place the first before the second, keep their relative order or place the second first.
+
+```php
+$v = std::vector<int>([1, 3, 2]);
+$v->sort(fn(int $a, int $b): int => $b <=> $a);
+echo $v->first(); // 3
+```
+
+### Filtering, mapping and reducing with typed callbacks
+
+```php
+$numbers = std::vector<uint8>([1, 2, 3, 4]);
+$scores = $numbers
+    ->filter(fn(int $n): bool => $n > 2)
+    ->map(fn(int $n): int => $n * 100);
+$total = $scores->reduce(fn(int $sum, int $n): int => $sum + $n, 0);
+echo $total; // 700
+```
+
+| Method | Callback signature | Result |
+| --- | --- | --- |
+| `filter($predicate)` | `std::func<(T): bool>` | Keeps elements for which the predicate returns `true`, preserving their storage type. |
+| `map($transform)` | `std::func<(T): U>` | Builds a new container with element type `U` from the callback results. |
+| `reduce($combine, $initial)` | `std::func<(A, T): A>` | Passes the accumulator and each element to the callback in turn. Returns the final accumulator, or the initial value for an empty container. |
+
+For Vector and one-dimensional Array, `filter()` and `map()` return new Vectors. Map and OrderedMap preserve their container kind, keys and key storage. The callback receives only the value. `reduce()` follows iteration order, so use an ordered container when order matters. List and Dict keep their PHP array methods.
+
+Pass a closure or a `std::func` with a known signature. The compiler checks arity, parameter types and return type. Reference parameters are unsupported. In `reduce()`, the initial value, accumulator parameter and result must agree on the PHP type. In `std::func` signatures, use `int` for fixed-width integer parameters and `float` for `float32`. In the example, filtering preserves `uint8`. Mapping produces a `std::vector<int>` that can hold `300` and `400`.
+
+Native objects compare by identity. Slicing and filtering keep references to the original objects. A callback with a Native class in its signature receives Native objects directly. Results containing Native objects still require a matching typed container. Passing a `null` slot to a non-null Native object parameter throws `Error`.
+
+Avoid modifying the source in a callback. Structural changes to the source Vector or map are forbidden during iteration and callbacks, including through aliases. If a comparator throws, the sort leaves the order intact. Side effects of the callback itself remain.
+
+### Compile-time inline closures
+
+For an arrow function or anonymous function passed directly to `filter()`, `map()`, `reduce()` or `sort()`, TypePHP can emit a local C++ lambda when the signature is known, the callback stays within the call and the captures are supported. No extra annotation is required. The algorithm calls the lambda directly, skipping ZendVM dispatch for each element. The C++ compiler decides whether to expand the body at the call site.
+
+```php
+$v = std::vector<uint8>([1, 2, 3, 255]);
+$result = $v->filter(fn(int $n): bool => $n > 2)
+            ->map(fn(int $n): int => $n * 10);
+echo $result->last(); // 2550
+```
+
+The lambda receives the element in its storage type. Expressions in the body retain TypePHP arithmetic semantics.
+
+| Element | PHP parameter | C++ input | Behavior in the body |
+| --- | --- | --- | --- |
+| Fixed-width integer | `int` or the exact integer type | Matching integer type such as `uint8_t` | Uses PHP `int` arithmetic, including the existing signed conversion for high `uint64` values. |
+| `float32` | `float` or `float32` | `float` | Uses PHP `float` precision for arithmetic. Precision lost when storing the value cannot be recovered. |
+| Native class `Item` | `Item` | Native object pointer | Preserves identity and non-null checks. Property updates affect the original object. |
+
+In the example, `filter()` preserves `uint8` and `map()` returns `std::vector<int>` as declared. Known scalar and Native object results return directly. Dynamic expressions retain return type checks.
+
+#### Explicit widths
+
+```php
+$v = std::vector<uint8>([100, 200]);
+$wide = $v->map(fn(uint8 $n): int => $n * 10);    // [1000, 2000]
+$bytes = $v->map(fn(uint8 $n): uint8 => $n * 10); // [232, 208]
+$sum = $v->reduce(fn(uint16 $a, uint8 $n): uint16 => $a + $n, 0); // 300
+```
+
+- Fixed-width declarations are limited to Native properties, C++ Std containers and direct inline callbacks for their algorithms. Element parameters can use `int` or `float`. An explicit width must match the stored value type exactly, including signedness. Maps pass only the value.
+- Widths govern input and return storage. Arithmetic and local assignments still use `int` or `float`. The declared or inferred return type determines the mapped element type. The second mapping converts each result to `uint8` on return. You are responsible for preventing truncation, overflow, sign changes and loss of `float32` precision.
+- By default, `reduce()` uses the type of the initial value. To select an accumulator width, declare the same fixed-width type on the first parameter and the return. TypePHP converts the initial value and each step’s result to that type. The initial conversion also applies to empty containers. PHP receives an `int` or `float`.
+- The `filter()` predicate must return `bool` and the `sort()` comparator must return `int`. A fixed-width signature requires an inline closure written directly in the algorithm call. Reference captures, binding `$this`, stored closures, `std::func` and `std::thread()` entry points cannot use these signatures. Compilation fails if inlining is unavailable.
+- Explicit widths require native scalar arithmetic for the corresponding type. `varint_types` and `bigint_types` exclude fixed-width integer parameters and results. `decimal_types` excludes `float32` parameters and results.
+- Without explicit widths you can reuse a matching `std::func`. The compiler rejects PHP `callable` values with unknown signatures, function name strings and ordinary invokable objects.
+
+By-value captures take a snapshot when the closure is created. Inline closures can capture a Native object by value, keeping a reference to the same object. Reference captures, binding `$this` and callbacks forwarded through variables follow existing closure and `std::func` rules and restrictions. Functions called inside the closure follow their own dispatch rules.
+
+### Algorithm fusion
+
+TPC can combine two or more consecutive `filter()` and `map()` calls on a Vector or a one-dimensional Array into one traversal. The methods can repeat in any order. No annotation is required. TPC can also fuse `slice()` when it can determine the range or count matches as it scans.
+
+```php
+$v = std::vector<uint8>([100, 200]);
+$result = $v->map(fn(uint8 $n): uint8 => $n * 10)
+            ->filter(fn(uint8 $n): bool => $n > 220)
+            ->map(fn(uint8 $n): uint16 => $n * 2);
+echo $result->first(); // 464
+```
+
+Each element passes through the stages in order. A failed predicate skips the remaining stages for that element. Only the final Vector is built. Each `map()` still converts its result before the next stage. Here `1000` and `2000` become `232` and `208` in `uint8` storage, so only `232` passes the filter. A `float32` return similarly rounds to single precision before the next stage uses PHP `float` arithmetic.
+
+- Fusion requires inline callbacks with known signatures. Use arrow functions or anonymous functions containing a single `return`. They may capture statically typed local scalars by value. Examples include numeric addition, subtraction, multiplication, division, integer remainder, comparisons and boolean operations. Native integer `/` and `%` accept variable divisors. Fusion adds no runtime zero checks. Ensure divisors are nonzero to avoid a possible process termination.
+- Function calls, property writes, reference captures, dynamic types, potentially throwing operations and forwarded `std::func` callbacks prevent fusion across that step. See the rules for Native property reads below. The usual signature checks still apply.
+- TPC fuses stages only when it can prove that reordering is safe. Otherwise the preceding stage finishes before the next one starts, preserving the order of effects, captures and exceptions. Assign a result to a local variable to keep that intermediate container.
+- The output Vector normally reserves space for the input length. It grows on demand if a filter precedes another stage and the final elements are wider than the input elements. Its `capacity()` may differ from a staged result. Use `count()` for the number of elements.
+
+In a local benchmark with 1,048,576 `uint16` elements, `filter → map` took 2.533 ms instead of 4.114 ms (1.62× speedup). The five-stage `map → filter → map → filter → map` took 2.187 ms instead of 9.529 ms (4.36×). These results are from Windows x64 with MSVC `/O2`. Gains depend on the platform, filter selectivity and callback cost. See the [benchmark and reproduction steps](../../benchmark/container-fusion/README.md).
+
+#### Reduce or count without building a Vector
+
+Append `reduce()` or `count()` to one or more `filter()` or `map()` calls when you need only a scalar result. Under the fusion rules above, TPC traverses the source at most once and allocates no result Vector.
+
+```php
+$bytes = std::vector<uint8>([100, 200, 1]);
+$sum = $bytes->map(fn(uint8 $n): uint8 => $n * 10)
+             ->filter(fn(uint8 $n): bool => $n > 200)
+             ->reduce(fn(uint16 $s, uint8 $n): uint16 => $s + $n, 0);
+$count = $bytes->filter(fn(uint8 $n): bool => $n >= 100)->count();
+echo $sum, ' ', $count; // 440 2
+```
+
+The mapped values are `232`, `208` and `10`. The first two pass the filter and are added in input order. The initial value and each subsequent result are converted to the accumulator's storage type, including fixed-width truncation and `float32` rounding. If the input is empty or no element passes the filter, `reduce()` returns the converted initial value and `count()` returns `0`.
+
+The reducer must also be an inline callback without side effects. A literal or a statically typed local scalar works as the initial value. If a function computes that value, TPC finishes the preceding transforms before calling the function to preserve evaluation order.
+
+In the same benchmark, the baseline already fused `filter → map` and stored the resulting Vector in a local variable. Chaining `reduce()` directly reduced the time from 2.821 ms to 0.860 ms (3.28×). Chaining `count()` reduced it from 2.325 ms to 0.533 ms (4.36×).
+
+#### When TPC can skip a map
+
+A pure `map()` changes values but preserves the number of elements and their keys. TPC checks the callback signature and fixed-width types first, then looks at which values the rest of the chain uses.
+
+```php
+$v = std::vector<uint8>([100, 200, 1]);
+$total = $v->map(fn(uint8 $n): uint8 => $n * 10)->count();
+$kept = $v->filter(fn(uint8 $n): bool => $n >= 100)
+          ->map(fn(uint8 $n): uint8 => $n * 10)->count();
+$large = $v->map(fn(uint8 $n): uint8 => $n * 10)
+           ->filter(fn(uint8 $n): bool => $n > 220)->count();
+echo $total, ' ', $kept, ' ', $large; // 3 2 1
+```
+
+- `$total` reads the source size directly in O(1). No loop or mapping callback is generated. The same applies to `map(...)->isEmpty()`. With `map(...)->slice(1, 2)->count()`, TPC computes the slice bounds without reading any elements.
+- `$kept` runs only the filter and counts its matches. The multiplication cannot affect that count.
+- `$large` needs the mapped values. Conversion to `uint8` gives `232`, `208` and `10`. Only `232` passes the filter. A `float32` result likewise rounds before a later predicate reads it.
+
+`keyExists()` also needs no mapped value when the mapping cannot affect the key or position being tested. For example, `$prices->map(...)->keyExists('tea')` can check the original key. An OrderedMap followed by `keys()` can skip a value-only mapping. TPC still preserves hash table rebuilds when their iteration order is observable.
+
+This optimization applies to eligible inline callbacks. Calls with side effects, forwarded `std::func` callbacks and Native object parameter checks stay in place. TPC conservatively retains maps containing division or remainder and adds no zero checks. A stored intermediate Vector still contains the mapped values. See `benchmark/container-fusion/map-elision-workload.php` for a comparison with the previous fused implementation.
+
+#### Slice before or after filtering
+
+TPC can fuse `slice()` with other operations on a Vector or a one-dimensional Array. The position of the slice determines what its offset counts.
+
+```php
+$v = std::vector<int>([1, 2, 3, 4, 5, 6, 7, 8]);
+$sum = $v->slice(-4, -1)->reduce(fn(int $s, int $n): int => $s + $n, 0);
+echo $sum; // 18
+
+$page = $v->filter(fn(int $n): bool => $n % 2 === 0)
+          ->slice(1, 2)
+          ->map(fn(int $n): int => $n * 10);
+// [40, 60]
+```
+
+- **Before the first filter**, the size is known. TPC can use integer locals, negative offsets and negative lengths. The sum reads only `5, 6, 7`. Consecutive slices narrow the same range. A direct `slice($offset, $length)->count()` or `slice($offset, $length)->isEmpty()` can use the bounds alone.
+- **After a filter**, the offset counts matching elements. With nonnegative bounds, the second chain skips `2`, maps `4` and `6`, then stops before reading `7`. Each slice counts only the elements that reach it. Omitting the length takes the rest.
+
+You can chain further transformations, a reduction or a query. Each `map()` still narrows fixed-width results and rounds `float32` at the same point. Saving the slice in a variable produces an independent Vector. Native elements retain their object identity. TPC can slice a Native source before a read-only transform. It keeps earlier Native callbacks and effectful arguments in order so no required null checks or side effects are skipped.
+
+In the `slice-workload.php` benchmark, summing the middle half was 2.36× faster. Filtering even numbers and summing an early page was 35.39× faster, compared with 1.11× for the last page. Both pages contain 8,192 elements. Only the early page avoids most of the scan.
+
+#### Use runtime pagination parameters
+
+You can pass `int` parameters or local variables directly to `slice()` after filtering. In native integer mode TPC also recognizes simple addition, subtraction and multiplication. This example numbers pages from 1.
+
+```php
+function evenPage(std::vector<int> $v, int $page, int $size): std::vector<int> {
+    return $v->filter(fn(int $n): bool => $n % 2 === 0)
+             ->slice(($page - 1) * $size, $size)
+             ->map(fn(int $n): int => $n * 10);
+}
+
+function main(): void {
+    $v = std::vector<int>([1, 2, 3, 4, 5, 6, 7, 8]);
+    $result = evenPage($v, 2, 2);
+    echo $result->first(), ' ', $result->last(); // 60 80
+}
+```
+
+TPC evaluates each bound once before the traversal. For page 2 the offset is 2. The filter skips past the first two matches (`2` and `4`), then `map()` processes `6` and `8`. With nonnegative bounds, no intermediate Vector is needed. A zero length gives an empty page. Omitting the length keeps all remaining matches.
+
+If any offset or length after filtering is negative, TPC uses the staged path to resolve it against the number of matches at that step. For example, `slice($offset, $size)` with `$offset = -2` and `$size = 2` takes the last two matches. Arguments with side effects, such as `slice($i++, $size)`, keep their original evaluation order and prevent fusion across the slice.
+
+In the same workload, taking an early page with runtime parameters took 0.0827 ms versus 2.5947 ms with explicit intermediate Vectors (31.37×). The last page and the negative-offset fallback both took about as long as the staged version.
+
+#### Stop searching once the result is known
+
+After one or more `filter()` or `map()` calls, these queries can skip the remaining elements when the pipeline meets the fusion rules. They allocate no result Vector.
+
+| Query | When the search stops | No match |
+| --- | --- | --- |
+| `first()` | The first element passes all filters, scanning from the front | Throws `UnderflowException` |
+| `last()` | The first element passes all filters, scanning from the back | Throws `UnderflowException` |
+| `isEmpty()` | Any element passes all filters, returning `false` | Returns `true` |
+| `contains($value)` | A result equals the search value, returning `true` | Returns `false` |
+| `indexOf($value)` | A result equals the search value, returning its position in the result sequence | Returns `-1` |
+| `keyExists($key)` | The position or key exists in the result | Returns `false` |
+| `getOrDefault($key, $default)` | The position or key is found, returning its value | Returns the converted default |
+
+```php
+$values = std::vector<uint8>([1, 100, 2, 200]);
+$index = $values->filter(fn(uint8 $n): bool => $n >= 100)
+                ->map(fn(uint8 $n): uint8 => $n * 10)
+                ->indexOf(208);
+echo $index; // 1
+```
+
+The filter keeps `100` and `200`. Multiplication by 10 followed by conversion to `uint8` produces `232` and `208`. The zero-based position of `208` is `1`. Both `contains()` and `indexOf()` convert the search value to the final element storage type and use the usual container comparison rules.
+
+If a function supplies the search value, TPC finishes the preceding transforms before calling it. Callbacks with side effects still run in the original order, even when a match occurs early.
+
+#### Look up a position or a key
+
+```php
+$v = std::vector<int>([1, 2, 3, 4, 5, 6]);
+$value = $v->filter(fn(int $n): bool => $n % 2 === 0)
+           ->map(fn(int $n): int => $n * 10)
+           ->getOrDefault(1, -1);
+$found = $v->filter(fn(int $n): bool => $n % 2 === 0)->keyExists(3);
+var_dump($value, $found); // int(40), bool(false)
+
+$prices = std::map<string, int>();
+$prices['tea'] = 12;
+$price = $prices->filter(fn(int $n): bool => $n >= 10)
+                ->getOrDefault('tea', 0);
+echo $price; // 12
+```
+
+For a Vector or a one-dimensional Array, positions start at zero in the **result**. The first query skips `2`, maps `4` to `40` and stops there. The second asks for a fourth even number. There are only three. Negative indices are out of range.
+
+- With only `map()` and `slice()`, TPC can locate a position directly. `keyExists()` needs only the bounds. After filtering, only values that reach the query advance its position. A negative bound after filtering still uses the staged slice path.
+- On Map and OrderedMap, `filter()` and `map()` preserve keys. TPC can find `'tea'` first and test just its value. After `keys()` or `values()`, the argument is a position in iteration order. TPC preserves any hash table rebuild needed to keep that order.
+- `getOrDefault()` evaluates the key first and the default once, even on a hit. The default converts to the final storage type, including fixed-width integers and `float32`. Calls or mutations in either argument keep the query staged. A Native object source also keeps the query staged so later null checks still run.
+
+In `benchmark/container-fusion/lookup-workload.php`, the early-hit case inspected only 16,385 of 1,048,576 inputs. It was 197.96× faster for `getOrDefault()` and 149.01× faster for `keyExists()`. A miss requiring the entire scan was 2.85× and 2.39× faster, respectively. The gain depends on how soon the requested position is reached.
+
+#### Process Map and OrderedMap keys or values directly
+
+Chain algorithms after `keys()` or `values()` when you only need to consume the keys or values. For scalar containers, TPC can read entries directly and skip the intermediate Vector. Saving the result of `keys()` or `values()` still produces an independent Vector.
+
+```php
+$prices = std::orderedMap<string, uint16>();
+$prices['pear'] = 8;
+$prices['apple'] = 12;
+$prices['lime'] = 3;
+
+$names = $prices->filter(fn(uint16 $p): bool => $p >= 8)->keys();
+echo $names->first(); // apple
+
+$total = $prices->values()
+                ->map(fn(uint16 $p): uint16 => $p * 2)
+                ->reduce(fn(int $sum, uint16 $p): int => $sum + $p, 0);
+echo $total; // 46
+```
+
+The first pipeline visits prices in key order and writes matching keys directly to the result Vector. The second reads each price, doubles it and adds it to the total without a temporary container. Fixed-width callback parameters must match the current element storage. Use the key type after `keys()` and the value type after `values()`.
+
+| Pipeline | Fusion rules |
+| --- | --- |
+| Map or OrderedMap starting with `keys()` or `values()` | Subsequent slices, filters, maps, reductions, counts and queries can fuse. Calls such as `keys()->count()` and `values()->isEmpty()` read the source size directly. |
+| OrderedMap starting with `filter()` or `map()` | Process values in key order, preserving the original keys and their storage type. You can continue with a reduction, a query or a projection of keys or values. |
+| Map starting with `filter()` or `map()` | A final `count()`, `isEmpty()`, `contains()`, `keyExists()` or `getOrDefault()` can skip intermediate maps. Other pipelines retain rebuilds that may change iteration order. A subsequent projection can still fuse with later operations. |
+
+Map has no fixed iteration order. `$map->values()->last()` returns the last value in the current iteration order and requires a full forward scan. Use OrderedMap when key order matters. Dynamic values and callbacks with side effects retain staged execution.
+
+#### Slice projected keys or values
+
+Chain `slice()` directly after `keys()` or `values()` to take a page without copying the entire projection. The offset is a zero-based integer position, even when the map uses string keys. The length counts entries.
+
+```php
+$prices = std::orderedMap<string, uint16>();
+$prices['tea'] = 12;
+$prices['apple'] = 8;
+$prices['milk'] = 10;
+$prices['pear'] = 9;
+
+$page = $prices->keys()->slice(1, 2);
+echo $page->first(), ' ', $page->last(), "\n"; // milk pear
+
+$total = $prices->values()->slice(-2)
+                ->reduce(fn(int $sum, uint16 $n): int => $sum + $n, 0);
+echo $total; // 21
+```
+
+OrderedMap visits `apple`, `milk`, `pear`, `tea` in key order. The page is an independent Vector containing `milk` and `pear`. The sum reads the last two prices (`9 + 12`) without creating either a full projection or a page Vector.
+
+- **Map** uses the table's current iteration order. It skips entries from the beginning and can stop when the page is full. Taking the last page can still require a full scan. If a preceding operation rebuilds the hash table, TPC preserves that rebuild before choosing positions.
+- **OrderedMap** can seek from the nearer end when the bounds are known, keeping the same result order. A plain `keys()->slice(1, 2)->count()` can use the size alone on either map.
+- Before filtering, negative offsets and lengths are relative to the projection size. After filtering, positions count matches. The same [runtime pagination rules](#use-runtime-pagination-parameters) apply. Negative bounds after a filter require the number of matches. An argument with side effects keeps the original evaluation order.
+- A slice of Native values keeps the same object references. TPC preserves callbacks that must check Native parameters before a slice.
+
+In `benchmark/container-fusion/projection-slice-workload.php`, summing a page of 1,024 out of 65,536 entries was 41.13× faster for an early Map page and 1.23× faster for its last page. The corresponding OrderedMap results were 72.61× and 60.14×. These measurements depend on the table layout and page position.
+
+#### Read Native object properties
+
+Vector, one-dimensional Array, Map and OrderedMap can filter Native objects, read scalar properties and accumulate a result in one traversal. The Map ordering rules above still apply.
+
+```php
+#[Native]
+class Sample {
+    public uint8 $id;
+    public function __construct(int $id) {
+        $this->id = $id;
+    }
+}
+
+function main(): void {
+    $rows = std::vector<Sample>();
+    $rows->push(new Sample(100));
+    $rows->push(new Sample(200));
+    $sum = $rows->filter(fn(Sample $r): bool => $r->id >= 100)
+                ->map(fn(Sample $r): uint8 => $r->id * 10)
+                ->reduce(fn(int $s, uint8 $n): int => $s + $n, 0);
+    echo $sum; // 440
+}
+```
+
+Both objects pass the filter. The `uint8` return type converts `1000` and `2000` to `232` and `208` before the `int` addition yields `440`. The pipeline builds neither a filtered object container nor a Vector of mapped values.
+
+- Callbacks may read public, non-nullable scalar instance properties directly on a parameter, including fixed-width integers and `float32`. The property must have no getter hook. Capture a Native object by value to compare identity with `===` or `!==`.
+- `filter()` and an identity map such as `map(fn(Sample $r): Sample => $r)` preserve the original object. The result container is independent. Changes to an object's properties remain visible through other references to it. Null checks and GC roots remain in place.
+- `count()` and `reduce()` with a scalar accumulator can fuse with the preceding stages. For Native object sources, `first()`, `last()`, `isEmpty()`, `contains()`, `indexOf()`, `keyExists()` and `getOrDefault()` run after those stages finish so a later uninitialized slot still triggers its parameter check.
+- Property writes, method calls, constructing or cloning objects, nested property reads and object accumulators preserve the corresponding stage boundaries.
+
+### How do I clear a container?
+
+```php
+$scores = std::vector<int>([80, 95]);
+$scores->clear();
+$scores[] = 100;
+echo $scores[0];  // 100
+```
+
+Clearing a Vector, Map or OrderedMap removes every entry. Other variables sharing the container see the change. A fixed Array keeps its dimensions and resets its elements to their initial values. Finish iterating a resizable container before clearing it.
+
+The compiler rejects `unset($scores)` and replacing a container binding with a dynamic value. In a Vector or Array, `unset($scores[0])` resets that element and keeps the length unchanged.
+
+### Can I read a container directly from a function call?
+
+If `items()` returns a `std::vector<int>`, you can use `items()[0]`, `count(items())` or `foreach (items() as $item)`. Each expression calls the function once. Use `$items = items();` to reuse the result.
 
 ## std::array
 
@@ -304,6 +757,49 @@ $map = std::orderedMap<string, User>();
 
 Class-typed containers check the object type at write time to prevent mixing in incorrect objects.
 
+## Fixed-width integers and float32
+
+If sensor IDs range from 0 to 65535, you can store them as `uint16`. Use `float32` for temperatures when single precision is sufficient.
+
+```php
+#[Native]
+class Reading
+{
+    public uint16 $sensor;
+    public float32 $temperature;
+}
+
+function main(): void
+{
+    $r = new Reading();
+    $r->sensor = 7;
+    $r->temperature = 23.5;
+
+    $latest = std::map<uint16, float32>();
+    $latest[$r->sensor] = $r->temperature;
+    $latest[8] = 21;
+    var_dump($latest[7], $latest[8]);
+}
+```
+
+This prints `float(23.5)` and `float(21)`. The first write uses the matching Native fields directly. The second converts the integer key `8` to `uint16` and the integer value `21` to `float32`.
+
+| Type | Map and OrderedMap keys | Array, Vector, Map and OrderedMap values | PHP expression type |
+| --- | --- | --- | --- |
+| `int8`, `int16`, `int32` | Yes | Yes | `int` |
+| `uint8`, `uint16`, `uint32`, `uint64` | Yes | Yes | `int` |
+| `float32` | No | Yes | `float` |
+
+These types are available only in the C++ containers above, in [direct inline algorithm callbacks](#explicit-widths) and on [Native properties](NATIVE_CLASS_OBJECT.md), including promoted constructor properties. They are invalid in `std::list`, `std::dict`, ordinary class properties, regular function and method parameters and returns, `std::func` signatures and `std::thread()` entry points. You can pass or return a whole container with an exact type match. For example, a function expecting `std::vector<int>` cannot accept `std::vector<uint8>`.
+
+Writes check the PHP value type before converting to the destination storage type. A Native field can skip conversion only when its storage type matches exactly, including signedness. Lookups, updates and deletions use the same key conversion. When you pass an element to the Zend VM or convert a container to a PHP array, fixed-width integer keys and values become PHP `int` values and `float32` becomes PHP `float`.
+
+Compound assignments on fixed-width integer elements follow the same rules as Native properties. The operation uses signed `int` arithmetic and converts the result back to the element type. For example, if the first element of a `std::vector<uint64>` holds `7`, `$values[0] %= -3` stores `1`.
+
+> **You are responsible for range, signedness and precision.** Assignments, copies and array imports do not check for lossless conversion. Integers can overflow, lose high bits or change sign. Reading a `uint64` above `PHP_INT_MAX` can produce a negative number. A `float32` can overflow or lose precision. For example, `16777217.0` can round to `16777216.0`. Converting back to `float` cannot recover the lost precision.
+>
+> Distinct keys can also become equal after conversion. In `std::map<uint8, int>`, both `1` and `257` become key `1`, so the later write overwrites the previous value.
+
 ## Conversion with PHP Array
 
 When a std container is assigned to an ordinary variable, it is automatically converted to a PHP Array:
@@ -343,6 +839,8 @@ $a = $b; // compile failure
 
 Use the full generic type for parameters and returns. Ordinary Std Containers **pass and return the Box by value and share the underlying C++ container**. The caller sees changes made by the callee. When a function returns its parameter, the original variable and the result still share the contents. See [how updates work in both directions](TYPE_ANNOTATIONS.md#parameters-and-returns).
 
+Inherited read-write properties must keep their full generic type. A child cannot change a parent’s `std::list<int>` property to `std::list<string>`. TypePHP also rejects a child property with the same name as a private property in the parent.
+
 Here, `values()` creates a new container. The caller retains the returned Box and calls `update()` to modify that same container.
 
 ```php
@@ -364,7 +862,7 @@ function main(): void
 }
 ```
 
-For an existing Box use `$vector = $boxes['items']->toStdVector(Type::Int);`. Mismatched container kinds or types throw `TypeError`. Containers holding Native Objects pass by C++ reference and cannot be recovered from a Box or returned by value. See [storage and passing rules](TYPE_ANNOTATIONS.md).
+For an existing Box use `$vector = $boxes['items']->toStdVector<int>();`. The compiler rejects known type mismatches. A mismatch in a dynamic Box throws `TypeError` at runtime. Containers holding Native Objects pass by C++ reference and cannot be recovered from a Box or returned by value. See [storage and passing rules](TYPE_ANNOTATIONS.md).
 
 Use a generic constructor to create an independent container from a PHP array or Box. `std::vector<int>($data)` requires a PHP array satisfying `array_is_list()`. `std::vector<int>($box)` checks and copies a vector. See [runtime initialization](STD_CONTAINER_INITIALIZATION.md) for all four container kinds.
 

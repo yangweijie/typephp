@@ -38,20 +38,28 @@ function main(): void
 }
 ```
 
-If `foo()` declares a `std::vector<int>` return type, `$a = foo();` retains the Box returned by that call. So does `$v = foo()->toStdVector(Type::Int);`. The recovery method is optional when the return type is known. Using `$copy = std::vector<int>(foo());` [constructs an independent copy](STD_CONTAINER_INITIALIZATION.md). If `foo()` creates a new container each time, separate calls produce independent containers. To copy the vector you already received, use `$copy = std::vector<int>($a);`.
+If `foo()` declares a `std::vector<int>` return type, `$a = foo();` retains the Box returned by that call. So does `$v = foo()->toStdVector<int>();`. The recovery method is optional when the return type is known. Using `$copy = std::vector<int>(foo());` [constructs an independent copy](STD_CONTAINER_INITIALIZATION.md). If `foo()` creates a new container each time, separate calls produce independent containers. To copy the vector you already received, use `$copy = std::vector<int>($a);`.
 
 Ordinary Std Container parameters exclude `&`, defaults, variadics and property promotion. Functions with generic return types require direct AOT calls. All normal paths must return an exactly matching value. Receive a C++ container in a separate assignment to a new local at function top level. Both parameter binding and result binding check the Box type and recover a C++ reference.
 
 Fixed arrays and vectors have no holes. Unsetting an element resets its value. Writing `$v[count($v)] = $x` is out of bounds. Append with `$v[] = $x`.
 
-A [Native Container](GLOSSARY.md) holds Native Objects and passes directly by C++ reference. A local or a request-scoped Native Class static property owns its GC root. It cannot escape through a Box, Zend Array, dynamic call or return value. See [Native Classes](NATIVE_CLASS_OBJECT.md) for request cleanup.
+A [Native Container](GLOSSARY.md) holds Native Objects and passes directly by C++ reference. Locals and static Native Class properties register roots. Instance containers are traced through their owners. It cannot escape through a Box, Zend Array, dynamic call or return value. See [Native Classes](NATIVE_CLASS_OBJECT.md) for request cleanup.
+
+### Local assignments
+
+If `$v` is an ordinary Vector local, assigning `$a = $v;` to a new ordinary variable produces a PHP array. If `$a` already owns an independent container of the same type, assignment copies the contents into the existing Box. Receiving a typed return value shares its Box. See [built-in generics](GENERICS.md).
+
+### Property ownership
+
+A Zend property holding an ordinary Std Container stores a Box. Use `$items = $obj->items->toStdVector<int>();` to keep that vector alive across reads and writes. Native classes hold C++ containers directly. Modify their elements without replacing the field. Request shutdown clears static fields.
 
 ## Existing values and dynamic access
 
 [Typed PHP arrays](TYPED_ARRAYS.md) retain copy-on-write and allow reference parameters with identical contracts. Local assignment propagates the contract. An ordinary array or a copy of a dynamic property requires explicit validation. `std::list<int>($raw)` and `std::dict<string, int>($raw)` can also be passed by value or returned directly with matching types.
 
-Use `$items = $boxes['items']->toStdVector(Type::Int);` to recover an existing Box from an array. The local retains the original Box. All six [conversion keyword methods](COMPILE_TIME_FUNCTIONS.md#std-container-conversion-keyword-methods) keep their original argument syntax.
+Use `$items = $boxes['items']->toStdVector<int>();` to recover an existing Box from an array. The local retains the original Box. All six [conversion keyword methods](COMPILE_TIME_FUNCTIONS.md#std-container-conversion-keyword-methods) use generic type arguments followed by empty parentheses.
 
 ## Metadata
 
-Declaration caches and library stubs preserve the container kind, key and value types, resolved class names and all dimensions. A declaration change invalidates dependent callers. Library stubs use PHP-compatible internal metadata for reimport. Files read directly by ZendVM or OPcache must still use PHP syntax. For callback parameters, see [Generic callback signatures](STD_FUNC_DESIGN.md).
+Declaration caches and library stubs preserve the container kind, key and value types, resolved class names and all dimensions. A declaration change invalidates dependent callers. Library stubs use PHP-compatible internal metadata for reimport. Files read directly by ZendVM or OPcache must still use PHP syntax. For callback parameters, see [Strongly typed functions and closures](STD_FUNC_DESIGN.md).

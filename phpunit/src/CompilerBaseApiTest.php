@@ -19,6 +19,8 @@ use TypePhp\Exception\TestError;
 use TypePhp\Metadata\Constants;
 use TypePhp\Platform\Macos;
 use TypePhp\Platform\Windows;
+use TypePhp\StubGenerator\ClassInfo;
+use TypePhp\StubGenerator\FileInfo;
 use TypePhp\Type;
 
 /**
@@ -72,6 +74,19 @@ class CompilerBaseApiTest extends TestCase
         rmdir($dir);
     }
 
+    public function testGeneratedHeaderNamesDoNotRepeatTheWorkerBuildDirectory(): void
+    {
+        $build = 'C:\Users\runneradmin\AppData\Local\Temp\typephp-run-tests-4692-fbbbcc67ddc4\worker-1\build';
+        $this->setPropertyValue('buildDir', $build);
+        $this->compiler->setTargetName('dynamic_reference');
+        $file = $build . '/cache/runtime/async_runtime.php';
+        foreach ([$this->compiler->getDeclarationHeaderFile($file), $this->compiler->getArgInfoHeaderFile($file)] as $header) {
+            self::assertStringContainsString('cache_runtime_async_runtime', $header);
+            self::assertStringNotContainsString('runneradmin', basename($header));
+            self::assertLessThan(260, strlen($header));
+        }
+    }
+
     private function getPropertyValue(string $name): mixed
     {
         $class = $this->ref;
@@ -86,7 +101,6 @@ class CompilerBaseApiTest extends TestCase
     private function setPropertyValue(string $name, mixed $value): void
     {
         $prop = $this->ref->getProperty($name);
-        $prop->setAccessible(true);
         $prop->setValue($this->compiler, $value);
     }
 
@@ -764,13 +778,20 @@ YAML);
     public static function asyncExtensionDependencies(): array
     {
         return [
+            'detached block' => ['async { echo $value; }', '', ['swoole']],
+            'block result' => ['$p = async { return $value; }; await $p;', '', ['swoole']],
             'automatic' => ['async strlen("abc");', '', ['swoole']],
             'channel only' => ['std::chan(1);', '', ['swoole']],
             'latch only' => ['std::latch(0);', '', ['swoole']],
             'socket only' => ['std::socket(AF_INET, SOCK_STREAM);', '', ['swoole']],
-            'router only' => ['std::router(":9501");', '', ['swoole']],
+            'router only' => ['std::router();', '', ['swoole']],
+            'exclusive waits' => ['if (is_object($value)) { await $value; } else { await $value; }', '', ['swoole']],
+            'replacement' => ['await $value; $value = async strlen("a"); await $value;', '', ['swoole']],
+            'runtime value check' => ['$value = 0; await $value;', '', ['swoole']],
+            'runtime second wait' => ['await $value; await $value;', '', ['swoole']],
             'await only' => ['await $value;', 'ext-deps: [curl]', ['curl', 'swoole']],
             'already declared' => ['async strlen("abc");', 'ext-deps: [SWOOLE, curl]', ['SWOOLE', 'curl']],
+            'explicit SPL' => ['await $value;', 'ext-deps: [spl, curl]', ['spl', 'curl', 'swoole']],
         ];
     }
 
@@ -793,20 +814,74 @@ YAML);
         self::assertSame($expected, $this->compiler->getExtensionDependencies());
         $extension = file_get_contents($this->compiler->genExtension());
         preg_match_all('/ZEND_MOD_REQUIRED\("([^"]+)"\)/', $extension, $matches);
-        self::assertSame($expected, $matches[1]);
+        // MINIT also needs SPL to register the async runtime's TimeoutException
+        // subclass of RuntimeException. Preserve explicitly declared dependencies.
+        $moduleDependencies = in_array('spl', array_map('strtolower', $expected), true)
+            ? $expected
+            : [...$expected, 'SPL'];
+        self::assertSame($moduleDependencies, $matches[1]);
         $extensions = array_map('strtolower', $this->invokeMethod('resolvePhpBuilderExtensions'));
         self::assertSame(1, array_count_values($extensions)['swoole'] ?? 0);
+    }
+
+    public static function invalidAsyncBindings(): iterable
+    {
+        $fixed = 'await requires var storage for $n';
+        $simple = 'async results require a simple var variable';
+        $storage = 'async requires var storage for $n';
+        yield 'int' => ['$n = 1; await $n;', $fixed];
+        yield 'float' => ['$n = 1.5; await $n;', $fixed];
+        yield 'stream' => ['$n = fopen("php://memory", "r"); await $n;', $fixed];
+        yield 'property' => ['$p->result = async strlen("a");', $simple];
+        yield 'index' => ['$data = []; $data[0] = async strlen("a");', $simple];
+        yield 'block local' => ['async { $inside = 42; } echo $inside;', 'is not defined'];
+        yield 'block cannot break outer loop' => ['while ($p) { async { break; } }', 'Cannot break outside loop'];
+        yield 'block property' => ['$p->result = async { return 1; };', $simple];
+        yield 'block typed' => ['$n = 1; $n = async {};', $storage];
+        yield 'new target' => ['$task = async { return $task; };', 'is not defined'];
+        yield 'static method' => ['$task = async { return $this; };', 'is not defined', true];
+        yield 'later reference in spread' => ['async preg_match(...$p);', 'async does not support reference arguments'];
+        yield 'block yield' => ['$task = async { yield 1; };', 'cannot use yield'];
+        yield 'block yield from' => ['async { yield from [1]; }', 'cannot use yield'];
+        yield 'inline closure reference' => ['async (function (int &$n) { $n++; })($p);', 'async does not support reference arguments'];
+        yield 'inline arrow reference' => ['async (fn(int &$n): int => ++$n)($p);', 'async does not support reference arguments'];
+        yield 'inner property' => ['$q = $p->result = async strlen("a");', $simple];
+        yield 'outer index' => ['$data = []; $data[0] = $p = async strlen("a");', $simple];
+        yield 'inner typed' => ['$n = 1; $p = $n = async strlen("a");', $storage];
+        yield 'outer typed' => ['$n = 1; $n = $p = async strlen("a");', $storage];
+    }
+
+    #[DataProvider('invalidAsyncBindings')]
+    public function testInvalidAsyncBindings(string $body, string $diagnostic, bool $static = false): void
+    {
+        global $translator;
+        $translator = $this->compiler;
+        $this->compiler->setBuildMode(CompilerBase::BUILD_MODE_BIN);
+        $project = $this->createProjectFile("sources:\n  - main.php\n");
+        $worker = 'function worker(mixed $p): void { ' . $body . ' }';
+        if ($static) {
+            $worker = 'class Worker { public static ' . $worker . ' }';
+        }
+        file_put_contents(dirname($project) . '/main.php', '<?php ' . $worker . ' function main(): void {}');
+        $files = $this->invokeMethod('parseProjectYaml', $project);
+        $this->compiler->addFiles($files);
+        $this->expectException(TestError::class);
+        $this->expectExceptionMessage($diagnostic);
+        foreach ($this->invokeMethod('preprocessProjectFiles', $files, 'async-bindings') as $file) {
+            $this->compiler->convertFile($file);
+        }
     }
 
     public static function nonExecutableAsyncTargets(): array
     {
         return [
+            'block' => [CompilerBase::BUILD_MODE_EXT, 'async {}'],
             'ext' => [CompilerBase::BUILD_MODE_EXT, 'async strlen("test");'],
             'lib' => [CompilerBase::BUILD_MODE_LIB, 'await $p;'],
             'channel' => [CompilerBase::BUILD_MODE_EXT, 'std::chan(1);'],
             'latch' => [CompilerBase::BUILD_MODE_LIB, 'std::latch(1);'],
             'socket' => [CompilerBase::BUILD_MODE_EXT, 'std::socket(AF_INET, SOCK_STREAM);'],
-            'router' => [CompilerBase::BUILD_MODE_EXT, 'std::router(":9501");'],
+            'router' => [CompilerBase::BUILD_MODE_EXT, 'std::router();'],
         ];
     }
 
@@ -2806,6 +2881,53 @@ YAML);
             $flags = $this->getPropertyValue('compilerBackend')->buildCompileOptions($options->toArray());
             $this->assertStringContainsString('-fvisibility=hidden', $flags);
             $this->assertStringContainsString('-include', $flags);
+        }
+    }
+
+    public function testLibraryNativeSourceControlsItsOwnHeaderOrder(): void
+    {
+        $this->compiler->setBuildMode(CompilerBase::BUILD_MODE_LIB);
+        $this->compiler->setTargetName('native_headers');
+        $source = $this->testDir . '/widget.cc';
+        file_put_contents($source, "#include <UIAutomationClient.h>\n#include <phpx.h>\n");
+
+        $options = $this->invokeMethod('getSourceCompileCommandOptions', $source, null);
+        self::assertArrayNotHasKey('forced_include', $options->toArray());
+        self::assertContains('TYPEPHP_NATIVE_HEADERS_EXPORTS=1', $options['user_defines']);
+    }
+
+    public function testLibraryStubSelfConstantsIgnorePreviousNamespace(): void
+    {
+        $code = <<<'PHP'
+<?php
+/** @import-library */
+namespace First {
+    class Options { public const int VALUE = 11; }
+}
+namespace Second {
+    class Options {
+        public const int VALUE = 22;
+        public const int ALIAS = self::VALUE;
+        public function run(int $value = self::VALUE): void {}
+    }
+}
+PHP;
+        $file = $this->testDir . '/options.stub.php';
+        file_put_contents($file, $code);
+        $this->compiler->addFiles([$file]);
+        $this->compiler->prepareFile($file);
+        $this->setPropertyValue('namespace', 'First');
+
+        $stub = FileInfo::parseStubFile($code, $this->compiler->getPhpVersion(), $file);
+        $options = $stub->classInfos[1];
+        self::assertSame('22', $options->funcInfos[0]->args[0]->defaultValue);
+        // Exercise the translator fallback when the constant isn't in the local map.
+        $previous = ClassInfo::$currentClass;
+        try {
+            ClassInfo::$currentClass = $options->name->toString();
+            self::assertSame(22, $options->constInfos[1]->getValue([])->value);
+        } finally {
+            ClassInfo::$currentClass = $previous;
         }
     }
 
